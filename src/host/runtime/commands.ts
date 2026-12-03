@@ -1,7 +1,8 @@
 import type { HostCommandContext } from "unkernel/web";
 import type { HostCommandFactory, HostTools } from "../bridge";
-import { runJs, runPython, runScriptModule, type NpmScript, type RunResult } from "./dynamic";
-import { decodeBase64 } from "./package-store";
+import { runClaudeBundle, runJs, runPython, runScriptModule, type NpmScript, type RunResult } from "./dynamic";
+import { decodeBase64, readSmall, readText, writeText } from "./r2fs";
+import { NPM_PREFIX } from "./prefix";
 
 const dec = new TextDecoder();
 
@@ -109,8 +110,7 @@ async function runNpmScript(host: HostTools, c: HostCommandContext, script: NpmS
 		argv = ["node", "-e", source];
 	} else {
 		filename = resolveGuestPath(script.cwd, parts[1] || "");
-		const stub = host.env.PACKAGES.get(host.env.PACKAGES.idFromName(host.id));
-		const files = await stub.readSmall(script.cwd, 1_000_000, 8_000_000);
+		const files = await readSmall(host.env.PACKAGES, script.cwd, 1_000_000, 8_000_000);
 		const file = files.find(entry => entry.path === filename);
 		if (!file) return emit(c, { code: 1, stdout: "", stderr: `npm: lifecycle script not found: ${filename}\n` });
 		source = new TextDecoder().decode(decodeBase64(file.base64));
@@ -136,14 +136,40 @@ export const npm: HostCommandFactory = (host) => async (c) => {
 			const code = await runNpmScript(host, c, script);
 			if (code) return code;
 		}
+		const note = await installClaudeLauncher(host);
+		if (note) result.stdout += note;
 		return await emit(c, { code: 0, stdout: result.stdout, stderr: result.stderr });
 	} catch (error) {
 		return await emit(c, { code: 1, stdout: "", stderr: `npm: ${error instanceof Error ? error.message : error}\n` });
 	}
 };
 
+const CLAUDE_BUNDLE = "/home/user/.local/lib/claude-code.bundle.js";
+const CLAUDE_LAUNCHER = "#!/bin/sh\nexec node --claude \"$@\"\n";
+
+async function installClaudeLauncher(host: HostTools) {
+	const js = await readText(host.env.PACKAGES, CLAUDE_BUNDLE);
+	if (!js) return "";
+	await writeText(host.env.PACKAGES, `${NPM_PREFIX}/bin/claude`, CLAUDE_LAUNCHER, 0o755);
+	return `claude: extracted Bun bundle (${(js.length / 1024).toFixed(0)} KB), launching it with node instead of the native ELF\n`;
+}
+
+async function runClaude(host: HostTools, c: HostCommandContext, args: string[]) {
+	try {
+		const js = await readText(host.env.PACKAGES, CLAUDE_BUNDLE);
+		if (!js) {
+			return await emit(c, { code: 1, stdout: "", stderr: "claude: no extracted JS bundle. Run npm install -g @anthropic-ai/claude-code first.\nThe native ELF is too large for this 64 MiB guest.\n" });
+		}
+		const result = await runClaudeBundle(host.env, js, args);
+		return await emit(c, result);
+	} catch (error) {
+		return await emit(c, { code: 1, stdout: "", stderr: `claude: ${error instanceof Error ? error.message : error}\n` });
+	}
+}
+
 export const node: HostCommandFactory = (host) => async (c) => {
 	const argv = [...c.args];
+	if (argv[0] === "--claude") return runClaude(host, c, argv.slice(1));
 	if (!argv.length || argv[0] === "-v" || argv[0] === "--version" || argv[0] === "-h" || argv[0] === "--help") {
 		return runCommand(host, c, "node");
 	}

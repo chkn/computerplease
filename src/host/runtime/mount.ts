@@ -1,18 +1,13 @@
 import { FsError, type Fs, type FsAttr, type FsDirEntry, type FsFile, type FsOpenFlags, type FsSetAttr } from "unkernel/web";
-import { decodeBase64, encodeBase64, type PackageStore, type VNode } from "./package-store";
 import { NPM_PREFIX } from "./prefix";
+import { CHUNK, chmod, ensureLayout, finish, mkdir, readChunkBytes, readdir, readlink, stat, symlink, unlink, unlinkDir, type VNode } from "./r2fs";
 
-const CHUNK = 1024 * 1024;
-
-type StoreStub = DurableObjectStub<PackageStore>;
-
-/** 9p view of the package store, mounted at NPM_PREFIX. */
+/** 9p view of the shared R2 package store, mounted at NPM_PREFIX. */
 export class PackageMount implements Fs {
 	#cache = new Map<string, Uint8Array>();
-	constructor(private stub: StoreStub) {}
+	constructor(private bucket: R2Bucket) {}
 
 	statfs() {
-		// The bytes live in the package Durable Object, not the 128 MiB guest disk.
 		return { bsize: 4096, blocks: 8_000_000, bfree: 6_000_000, bavail: 6_000_000, files: 2_000_000, ffree: 1_000_000 };
 	}
 
@@ -21,12 +16,12 @@ export class PackageMount implements Fs {
 	}
 
 	async readdir(path: string): Promise<FsDirEntry[]> {
-		const entries = await this.#call(() => this.stub.readdir(full(path)));
+		const entries = await this.#call(() => readdir(this.bucket, full(path)));
 		return entries.map(entry => ({ name: entry.name, type: entry.kind, ino: entry.ino }));
 	}
 
 	async readlink(path: string): Promise<string> {
-		return this.#call(() => this.stub.readlink(full(path)));
+		return this.#call(() => readlink(this.bucket, full(path)));
 	}
 
 	async open(path: string, flags: FsOpenFlags): Promise<FsFile> {
@@ -35,58 +30,46 @@ export class PackageMount implements Fs {
 		const blob = node.blob;
 		let size = node.size;
 		if (flags.truncate) {
-			const blob = await this.#call(() => this.stub.begin());
-			await this.#call(() => this.stub.finish(full(path), blob, node.mode, 0));
+			const id = crypto.randomUUID();
+			await this.#call(() => finish(this.bucket, full(path), id, node.mode, 0));
 			size = 0;
 		}
 		return {
 			read: (offset, length) => this.#read(blob, offset, length, size),
-			write: async (offset, data) => {
-				await this.#call(() => this.stub.writeRange(blob, offset, encodeBase64(data)));
-				size = Math.max(size, offset + data.length);
-				this.#cache.clear();
-				return data.length;
-			},
 			getattr: () => Promise.resolve(attr({ ...node, size })),
 		};
 	}
 
 	async create(path: string, mode: number): Promise<FsFile> {
-		const blob = await this.#call(() => this.stub.begin());
-		await this.#call(() => this.stub.finish(full(path), blob, mode, 0));
+		const id = crypto.randomUUID();
+		await this.#call(() => finish(this.bucket, full(path), id, mode, 0));
 		return this.open(path, { read: true, write: true, truncate: false, append: false });
 	}
 
 	async mkdir(path: string, mode: number) {
-		await this.#call(() => this.stub.mkdir(full(path), mode));
+		await this.#call(() => mkdir(this.bucket, full(path), mode));
 	}
 
 	async symlink(path: string, target: string) {
-		await this.#call(() => this.stub.symlink(full(path), target));
+		await this.#call(() => symlink(this.bucket, full(path), target));
 	}
 
 	async remove(path: string, dir: boolean) {
 		if (dir) {
 			const entries = await this.readdir(path);
 			if (entries.length) throw new FsError("ENOTEMPTY", path);
-			await this.#call(() => this.stub.unlinkDir(full(path)));
+			await this.#call(() => unlinkDir(this.bucket, full(path)));
 			return;
 		}
-		await this.#call(() => this.stub.unlink(full(path)));
+		await this.#call(() => unlink(this.bucket, full(path)));
 	}
 
-	async rename(from: string, to: string) {
-		await this.#call(() => this.stub.rename(full(from), full(to)));
+	async rename() {
+		throw new FsError("EPERM", "rename");
 	}
 
 	async setattr(path: string, next: FsSetAttr) {
-		if (next.mode != null) await this.#call(() => this.stub.chmod(full(path), next.mode!));
-		if (next.size != null) {
-			const node = await this.#must(path);
-			if (node.kind === "file" && node.blob && next.size < node.size) {
-				await this.#call(() => this.stub.truncate(node.blob!, next.size!));
-			}
-		}
+		if (next.mode != null) await this.#call(() => chmod(this.bucket, full(path), next.mode!));
 	}
 
 	async #read(blob: string, offset: number, length: number, size: number) {
@@ -112,15 +95,14 @@ export class PackageMount implements Fs {
 		const key = `${blob}:${seq}`;
 		const hit = this.#cache.get(key);
 		if (hit) return hit;
-		const encoded = await this.#call(() => this.stub.readChunk(blob, seq));
-		const bytes = encoded ? decodeBase64(encoded) : new Uint8Array();
+		const bytes = await this.#call(() => readChunkBytes(this.bucket, blob, seq));
 		this.#cache.set(key, bytes);
 		if (this.#cache.size > 3) this.#cache.delete(this.#cache.keys().next().value!);
 		return bytes;
 	}
 
 	async #must(path: string) {
-		const node = await this.#call(() => this.stub.stat(full(path)));
+		const node = await this.#call(() => stat(this.bucket, full(path)));
 		if (!node) throw new FsError("ENOENT", path);
 		return node;
 	}
@@ -135,6 +117,11 @@ export class PackageMount implements Fs {
 			throw error;
 		}
 	}
+}
+
+export async function preparePackageMount(bucket: R2Bucket) {
+	await ensureLayout(bucket);
+	return new PackageMount(bucket);
 }
 
 function full(mountPath: string) {
@@ -156,8 +143,4 @@ function attr(node: VNode): FsAttr {
 		ctimeMs: node.mtime,
 		version: node.mtime,
 	};
-}
-
-export function packageStub(env: { PACKAGES: DurableObjectNamespace<PackageStore> }, tenantId: string) {
-	return env.PACKAGES.get(env.PACKAGES.idFromName(tenantId));
 }

@@ -38,10 +38,6 @@
       {
         "name": "ADMISSION",
         "class_name": "Admission"
-      },
-      {
-        "name": "PACKAGES",
-        "class_name": "PackageStore"
       }
     ]
   },
@@ -63,6 +59,18 @@
       "new_sqlite_classes": [
         "PackageStore"
       ]
+    },
+    {
+      "tag": "v4",
+      "deleted_classes": [
+        "PackageStore"
+      ]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PACKAGES",
+      "bucket_name": "computerplease-packages"
     }
   ],
   "rules": [

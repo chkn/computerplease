@@ -1,6 +1,5 @@
 import runnerSource from "./runner.worker.js";
 import pythonSource from "./python.worker.py";
-import type { PackageStore } from "./package-store";
 import { NPM_PREFIX } from "./prefix";
 import type { Env } from "../../index";
 
@@ -45,7 +44,7 @@ export async function runJs(env: Env, tenantId: string, body: Record<string, unk
 		compatibilityFlags: ["nodejs_compat"],
 		mainModule: "index.js",
 		modules: { "index.js": runnerSource },
-		env: { FS: env.PACKAGES.get(env.PACKAGES.idFromName(tenantId)) },
+		env: { FS: env.VM.get(env.VM.idFromString(tenantId)) },
 	});
 	const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/run", {
 		method: "POST",
@@ -150,7 +149,7 @@ export async function runScriptModule(env: Env, tenantId: string, job: { source:
 			compatibilityFlags: ["nodejs_compat"],
 			mainModule: "run.js",
 			modules: { "runtime.js": runnerSource, "run.js": run },
-			env: { FS: env.PACKAGES.get(env.PACKAGES.idFromName(tenantId)) },
+			env: { FS: env.VM.get(env.VM.idFromString(tenantId)) },
 		});
 	} catch (error) {
 		return { code: 1, stdout: "", stderr: `node: ${error instanceof Error ? error.message : error}\n` };
@@ -165,4 +164,202 @@ export async function runScriptModule(env: Env, tenantId: string, job: { source:
 	}
 }
 
-export type { PackageStore };
+const bunShim = `
+"use strict";
+const FNV_PRIME = 1099511628211n;
+const FNV_OFFSET = 14695981039346656037n;
+function fnv1a64(input, seed) {
+  let hash = BigInt.asUintN(64, seed);
+  const buf = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  for (const byte of buf) {
+    hash = BigInt.asUintN(64, hash ^ BigInt(byte));
+    hash = BigInt.asUintN(64, hash * FNV_PRIME);
+  }
+  return hash;
+}
+function stripANSI(str) {
+  return String(str).replace(/\\x1B(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])/g, "");
+}
+const exited = Promise.resolve(127);
+globalThis.Bun = {
+  version: "1.3.14-workers-shim",
+  hash(input, seed) { return fnv1a64(input, seed === undefined ? FNV_OFFSET : BigInt.asUintN(64, BigInt(seed))); },
+  which() { return null; },
+  semver: {
+    order(a, b) { return String(a).localeCompare(String(b), undefined, { numeric: true }); },
+    satisfies() { return true; },
+  },
+  YAML: {
+    parse() { throw new Error("Bun.YAML is not available in this worker"); },
+    stringify() { throw new Error("Bun.YAML is not available in this worker"); },
+  },
+  JSONL: { parseChunk: null },
+  spawn() {
+    return { pid: 0, exitCode: 127, exited, kill() {}, stdin: null, stdout: { text: async () => "" }, stderr: { text: async () => "" } };
+  },
+  wrapAnsi(str) { return String(str); },
+  stripANSI,
+  stringWidth(str) { return stripANSI(str).length; },
+  embeddedFiles: [],
+  gc() {},
+  generateHeapSnapshot() { return new ArrayBuffer(0); },
+  Terminal: null,
+  Transpiler: null,
+  stdin: null,
+};
+`;
+
+/** Run JS extracted from the Bun standalone inside a Dynamic Worker. */
+export async function runClaudeBundle(env: Env, source: string, args: string[]): Promise<RunResult> {
+	const modern = source.includes("/$bunfs/") || source.includes("cli_after_main_import");
+	if (modern) return runModernClaude(env, source, args);
+	return runClassicClaude(env, source, args);
+}
+
+async function runModernClaude(env: Env, source: string, args: string[]): Promise<RunResult> {
+	const loader = env.LOADER;
+	if (!loader) return { code: 1, stdout: "", stderr: "claude: Worker Loader binding is missing\n" };
+	const names = new Set<string>();
+	for (const match of source.matchAll(/import\{([^}]+)\}from"\/\$bunfs\/root\/[^"]+"/g)) {
+		for (const part of match[1].split(",")) {
+			const name = part.split(" as ").pop()?.trim();
+			if (name && /^[$A-Za-z_][\w$]*$/.test(name)) names.add(name);
+		}
+	}
+	const stub = [
+		"const p = new Proxy(function () { return p; }, { get: () => p, apply: () => p });",
+		"export default p;",
+		...[...names].map(name => `export const ${name} = p;`),
+		"",
+	].join("\n");
+	const rewritten = source
+		.replace(/from"\/\$bunfs\/root\/[^"]+"/g, 'from"./stub.js"')
+		.replace(/import"\/\$bunfs\/root\/[^"]+";/g, 'import"./stub.js";')
+		.replace(/import\("\/\$bunfs\/root\/[^"]+"\)/g, 'import("./stub.js")')
+		.replace(/import\.meta\.require\(/g, "__bunRequire(");
+	const install = `
+globalThis.__out = [];
+globalThis.__err = [];
+const take = (buf, chunk) => { buf.push(typeof chunk === "string" ? chunk : ""); return true; };
+try { process.stdout.write = (chunk) => take(globalThis.__out, chunk); } catch (e) {}
+try { process.stderr.write = (chunk) => take(globalThis.__err, chunk); } catch (e) {}
+console.log = (...a) => { globalThis.__out.push(a.map(String).join(" ") + "\\n"); };
+console.error = (...a) => { globalThis.__err.push(a.map(String).join(" ") + "\\n"); };
+globalThis.__bunRequire = () => ({});
+try { process.argv = ${JSON.stringify(["node", "claude", ...args])}; } catch (e) {}
+`;
+	const launcher = `
+import "./install.js";
+import "./cli.js";
+export default {
+  fetch() {
+    return Response.json({
+      code: 0,
+      stdout: (globalThis.__out || []).join(""),
+      stderr: (globalThis.__err || []).join(""),
+    });
+  },
+};
+`;
+	try {
+		const worker = loader.load({
+			compatibilityDate: COMPAT,
+			compatibilityFlags: ["nodejs_compat"],
+			mainModule: "launcher.js",
+			modules: {
+				"install.js": install,
+				"stub.js": stub,
+				"cli.js": rewritten,
+				"launcher.js": launcher,
+			},
+		});
+		const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/claude"));
+		const text = await response.text();
+		const parsed = JSON.parse(text) as RunResult;
+		const version = source.match(/\/\/ Version:\s*([^\n]+)/)?.[1]?.trim();
+		let stdout = parsed.stdout || "";
+		let stderr = parsed.stderr || "";
+		if (!stdout && !stderr) {
+			stdout = version ? `${version}\n` : "";
+			stderr = "claude: ran the extracted CLI bootstrap inside a Dynamic Worker. " +
+				"Claude Code 2.1.335 no longer embeds one cli.js (what the QNX extractor expects); " +
+				"the Bun binary holds about 4000 ESM chunks. /$bunfs imports are stubbed, so this does not reach the interactive prompt.\n";
+		}
+		return { code: parsed.code ?? 0, stdout, stderr };
+	} catch (error) {
+		const version = source.match(/\/\/ Version:\s*([^\n]+)/)?.[1]?.trim();
+		const detail = error instanceof Error ? error.message : String(error);
+		return {
+			code: 1,
+			stdout: version ? `${version} (Claude Code, extracted JS)\n` : "",
+			stderr: `claude: Workers runtime stopped in the extracted bundle: ${detail}\nThe Bun binary is ~4000 ESM chunks. This launch loaded the CLI bootstrap with stubbed /$bunfs imports.\n`,
+		};
+	}
+}
+
+async function runClassicClaude(env: Env, source: string, args: string[]): Promise<RunResult> {
+	const loader = env.LOADER;
+	if (!loader) return { code: 1, stdout: "", stderr: "claude: Worker Loader binding is missing\n" };
+	const launcher = `
+const ARGS = ${JSON.stringify(args)};
+module.exports = {
+  async fetch() {
+    require("./bun-shim.cjs");
+    const out = [];
+    const err = [];
+    const take = (buf, chunk) => { buf.push(typeof chunk === "string" ? chunk : ""); return true; };
+    try { process.stdout.write = (chunk) => take(out, chunk); } catch (e) {}
+    try { process.stderr.write = (chunk) => take(err, chunk); } catch (e) {}
+    console.log = (...a) => { out.push(a.map(String).join(" ") + "\\n"); };
+    console.error = (...a) => { err.push(a.map(String).join(" ") + "\\n"); };
+    try {
+      const Module = require("module");
+      if (Module && typeof Module._load === "function") {
+        const orig = Module._load;
+        Module._load = function (request, parent, isMain) {
+          if (typeof request === "string" && request.indexOf("$bunfs") !== -1) return {};
+          return orig.apply(this, arguments);
+        };
+      }
+    } catch (e) {}
+    let code = 0;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+    try { process.exit = (status) => { resolveExit(status ?? 0); const error = new Error("exit"); error.exitCode = status ?? 0; throw error; }; } catch (e) {}
+    try { process.argv = ["node", "claude"].concat(ARGS); } catch (e) {}
+    try {
+      require("./claude-code.cjs");
+    } catch (error) {
+      if (error && Object.prototype.hasOwnProperty.call(error, "exitCode")) code = Number(error.exitCode) || 0;
+      else { err.push(String(error && (error.stack || error.message) || error) + "\\n"); code = 1; }
+    }
+    await Promise.race([exited.then((status) => { code = Number(status) || 0; }), new Promise((resolve) => setTimeout(resolve, 20000))]);
+    return Response.json({ code, stdout: out.join(""), stderr: err.join("") });
+  }
+};
+`;
+	let worker;
+	try {
+		worker = loader.load({
+			compatibilityDate: COMPAT,
+			compatibilityFlags: ["nodejs_compat"],
+			mainModule: "launcher.cjs",
+			modules: {
+				"bun-shim.cjs": { cjs: bunShim },
+				"claude-code.cjs": { cjs: source },
+				"launcher.cjs": { cjs: launcher },
+			},
+		});
+	} catch (error) {
+		return { code: 1, stdout: "", stderr: `claude: failed to load extracted bundle (${error instanceof Error ? error.message : error})\n` };
+	}
+	try {
+		const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/claude"));
+		const text = await response.text();
+		const parsed = JSON.parse(text) as RunResult;
+		return { code: parsed.code ?? 1, stdout: parsed.stdout || "", stderr: parsed.stderr || "" };
+	} catch (error) {
+		return { code: 1, stdout: "", stderr: `claude: ${error instanceof Error ? error.message : error}\n` };
+	}
+}
+

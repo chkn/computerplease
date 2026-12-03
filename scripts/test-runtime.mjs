@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractTarGz, matchList, parseSpec, pickVersion, platformOk, satisfies } from "../src/host/runtime/runner.worker.js";
+import { BunScanner, extractTarGz, matchList, parseSpec, pickVersion, platformOk, satisfies } from "../src/host/runtime/runner.worker.js";
 
 let failed = 0;
 function check(name, cond) {
@@ -62,5 +62,18 @@ try {
 	console.error("skip wrapper tarball", error.message);
 }
 rmSync(dir, { recursive: true, force: true });
+const marker = new TextEncoder().encode("/$bunfs/root/src/entrypoints/cli.js\0// @bun @bytecode @bun-cjs\n");
+const inner = new TextEncoder().encode("(function(exports, require, module, __filename, __dirname) {\nrequire('fs');\nconsole.log('claude');\n})");
+const next = new TextEncoder().encode("\0/$bunfs/root/image-processor.js\0tail");
+const blob = new Uint8Array(8 + marker.length + inner.length + next.length);
+blob.set(marker, 8);
+blob.set(inner, 8 + marker.length);
+blob.set(next, 8 + marker.length + inner.length);
+const scan = new BunScanner();
+scan.push(blob.subarray(0, 12));
+scan.push(blob.subarray(12));
+const extracted = scan.finish();
+check("bun bundle extracted", extracted && extracted.includes("require('fs')") && !extracted.startsWith("(function"));
+
 if (failed) { console.error(failed, "failed"); process.exit(1); }
 console.log("all runtime checks passed");

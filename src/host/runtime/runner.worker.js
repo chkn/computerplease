@@ -274,41 +274,189 @@ function safeName(name) {
 	return parts.join("/");
 }
 
+/** Same path as r2fs / commands.ts. The extracted Bun bundle, not the ELF. */
+const CLAUDE_BUNDLE = "/home/user/.local/lib/claude-code.bundle.js";
+const BUN_ENTRY = new TextEncoder().encode("/$bunfs/root/src/entrypoints/cli.js\0// @bun @bytecode @bun-cjs\n");
+const BUN_NEXT = new TextEncoder().encode("\0/$bunfs/root/image-processor.js");
+const BUN_WRAP = "(function(exports, require, module, __filename, __dirname) {";
+
+function indexOfBytes(hay, needle, from = 0) {
+	outer: for (let i = from; i + needle.length <= hay.length; i++) {
+		for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+		return i;
+	}
+	return -1;
+}
+
+function concatBytes(a, b) {
+	if (!a?.length) return b;
+	if (!b?.length) return a;
+	const out = new Uint8Array(a.length + b.length);
+	out.set(a);
+	out.set(b, a.length);
+	return out;
+}
+
+/** Stream the JS bundle out of a Bun standalone, the way qnx/claude-code-qnx does. */
+export class BunScanner {
+	constructor() {
+		this.phase = "seek";
+		this.tail = new Uint8Array();
+		this.parts = [];
+		this.size = 0;
+		this.byteTail = new Uint8Array();
+		this.byteParts = [];
+		this.byteOn = false;
+		this.best = null;
+		this.rank = 0;
+	}
+	push(chunk) {
+		if (!chunk?.length) return;
+		this.#scanModern(chunk);
+		if (this.phase === "done") return;
+		const data = concatBytes(this.tail, chunk);
+		if (this.phase === "seek") {
+			const at = indexOfBytes(data, BUN_ENTRY);
+			if (at < 0) {
+				this.tail = data.subarray(Math.max(0, data.length - (BUN_ENTRY.length - 1)));
+				return;
+			}
+			this.phase = "capture";
+			this.tail = new Uint8Array();
+			this.#capture(data.subarray(at + BUN_ENTRY.length));
+			return;
+		}
+		this.#capture(data);
+	}
+	#capture(data) {
+		const next = indexOfBytes(data, BUN_NEXT);
+		const nul = data.indexOf(0);
+		let end = data.length;
+		if (next >= 0) end = Math.min(end, next);
+		if (nul >= 0) end = Math.min(end, nul);
+		if (end) this.parts.push(data.subarray(0, end));
+		this.size += end;
+		if (end < data.length || this.size > 20 * 1024 * 1024) this.phase = "done";
+		this.tail = new Uint8Array();
+	}
+	#scanModern(chunk) {
+		const marker = new TextEncoder().encode("// @bun @bytecode\n");
+		let data = concatBytes(this.byteTail, chunk);
+		this.byteTail = new Uint8Array();
+		let offset = 0;
+		while (offset < data.length) {
+			if (this.byteOn) {
+				const nul = data.indexOf(0, offset);
+				if (nul < 0) {
+					this.byteParts.push(data.subarray(offset));
+					return;
+				}
+				this.byteParts.push(data.subarray(offset, nul));
+				this.#considerModern();
+				this.byteParts = [];
+				this.byteOn = false;
+				offset = nul + 1;
+				continue;
+			}
+			const at = indexOfBytes(data, marker, offset);
+			if (at < 0) {
+				this.byteTail = data.subarray(Math.max(offset, data.length - (marker.length - 1)));
+				return;
+			}
+			this.byteOn = true;
+			offset = at + marker.length;
+		}
+	}
+	#considerModern() {
+		const text = new TextDecoder().decode(this.byteParts.reduce((acc, part) => concatBytes(acc, part), new Uint8Array()));
+		const rank = text.includes("cli_after_main_import") ? 2
+			: text.includes("// Version:") && text.includes("process.argv") ? 1 : 0;
+		if (rank > this.rank) { this.best = text; this.rank = rank; }
+	}
+	finish() {
+		if (this.byteOn) this.#considerModern();
+		if (this.best && this.best.includes("process.argv")) return this.best;
+		if (this.phase === "seek") return null;
+		this.phase = "done";
+		const bytes = this.parts.reduce((acc, part) => concatBytes(acc, part), new Uint8Array());
+		let js = new TextDecoder().decode(bytes).replace(/\0+$/, "").trimEnd();
+		if (js.startsWith(BUN_WRAP)) {
+			js = js.slice(BUN_WRAP.length);
+			if (js.endsWith("})")) js = js.slice(0, -2);
+			else if (js.endsWith("})\n")) js = js.slice(0, -3);
+			js = js.trim();
+		}
+		if (!js.includes("require(")) return null;
+		return js;
+	}
+}
+
+function fsOf(env) {
+	const raw = env.FS;
+	if (!raw || typeof raw.pkg !== "function") return raw;
+	const call = (op, payload) => raw.pkg(op, payload ?? {});
+	return {
+		mkdir: (path, mode) => call("mkdir", { path, mode }),
+		unlink: (path) => call("unlink", { path }),
+		symlink: (path, target) => call("symlink", { path, target }),
+		link: (from, to) => call("link", { from, to }),
+		begin: () => call("begin", {}),
+		writeChunk: (blob, seq, base64) => call("writeChunk", { blob, seq, base64 }),
+		finish: (path, blob, mode, size) => call("finish", { path, blob, mode, size }),
+		list: (prefix) => call("list", { prefix }),
+		readSmall: (prefix, maxFile, maxTotal) => call("readSmall", { prefix, maxFile, maxTotal }),
+		chmod: (path, mode) => call("chmod", { path, mode }),
+	};
+}
+
+async function writeUtf8(env, path, text) {
+	const fs = fsOf(env);
+	const bytes = new TextEncoder().encode(text);
+	const blob = await fs.begin();
+	let seq = 0;
+	for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+		await fs.writeChunk(blob, seq++, b64(bytes.subarray(offset, offset + CHUNK)));
+	}
+	await fs.finish(path, blob, 0o644, bytes.length);
+}
+
 async function extractPackageStream(env, tarball, dest, log) {
 	const response = await fetch(tarball, { headers: { "user-agent": "computerplease-npm" } });
 	if (!response.ok || !response.body) throw new Error(`tarball ${response.status} ${tarball}`);
-	await env.FS.mkdir(dest, 0o755);
+	await fsOf(env).mkdir(dest, 0o755);
 	let sink = null;
 	await extractTarGz(response.body, {
 		entry: async (entry) => {
 			const name = safeName(entry.name);
 			if (!name) return;
 			const file = `${dest}/${name}`;
-			if (entry.kind === "dir") await env.FS.mkdir(file, entry.mode || 0o755);
+			if (entry.kind === "dir") await fsOf(env).mkdir(file, entry.mode || 0o755);
 			else if (entry.kind === "symlink") {
-				try { await env.FS.unlink(file); } catch { /* absent */ }
-				await env.FS.symlink(file, entry.target || "");
+				try { await fsOf(env).unlink(file); } catch { /* absent */ }
+				await fsOf(env).symlink(file, entry.target || "");
 			} else if (entry.kind === "link") {
 				const targetName = safeName(entry.target || "");
-				try { await env.FS.unlink(file); } catch { /* absent */ }
-				await env.FS.link(`${dest}/${targetName}`, file);
+				try { await fsOf(env).unlink(file); } catch { /* absent */ }
+				await fsOf(env).link(`${dest}/${targetName}`, file);
 			}
 		},
 		fileStart: async (entry) => {
 			const name = safeName(entry.name);
 			if (!name) { sink = null; return; }
 			if (entry.size > 8 * 1024 * 1024) log(`  ${name} (${(entry.size / 1024 / 1024).toFixed(1)} MiB)`);
-			const blob = await env.FS.begin();
-			sink = { file: `${dest}/${name}`, mode: entry.mode || 0o644, blob, seq: 0, size: 0, pending: new Uint8Array(0) };
+			const blob = await fsOf(env).begin();
+			const scan = entry.size > 1024 * 1024 && (name === "claude" || name.endsWith("claude.exe"));
+			sink = { file: `${dest}/${name}`, mode: entry.mode || 0o644, blob, seq: 0, size: 0, pending: new Uint8Array(0), scan: scan ? new BunScanner() : null };
 		},
 		data: async (chunk) => {
 			if (!sink || !chunk?.length) return;
+			sink.scan?.push(chunk);
 			const merged = new Uint8Array(sink.pending.length + chunk.length);
 			merged.set(sink.pending);
 			merged.set(chunk, sink.pending.length);
 			let offset = 0;
 			while (merged.length - offset >= CHUNK) {
-				await env.FS.writeChunk(sink.blob, sink.seq++, b64(merged.subarray(offset, offset + CHUNK)));
+				await fsOf(env).writeChunk(sink.blob, sink.seq++, b64(merged.subarray(offset, offset + CHUNK)));
 				offset += CHUNK;
 				sink.size += CHUNK;
 			}
@@ -317,10 +465,15 @@ async function extractPackageStream(env, tarball, dest, log) {
 		fileEnd: async () => {
 			if (!sink) return;
 			if (sink.pending.length) {
-				await env.FS.writeChunk(sink.blob, sink.seq, b64(sink.pending));
+				await fsOf(env).writeChunk(sink.blob, sink.seq, b64(sink.pending));
 				sink.size += sink.pending.length;
 			}
-			await env.FS.finish(sink.file, sink.blob, sink.mode, sink.size);
+			await fsOf(env).finish(sink.file, sink.blob, sink.mode, sink.size);
+			const js = sink.scan?.finish();
+			if (js) {
+				log(`extracted Bun bundle (${(js.length / 1024).toFixed(0)} KB) -> ${CLAUDE_BUNDLE}`);
+				await writeUtf8(env, CLAUDE_BUNDLE, js);
+			}
 			sink = null;
 		},
 	});
@@ -574,8 +727,8 @@ function runFunction(mem, filename, source, module, argv, cwd) {
 }
 
 export async function loadMem(env, prefix) {
-	const nodes = await env.FS.list(prefix);
-	const small = await env.FS.readSmall(prefix, SMALL_FILE, SMALL_TOTAL);
+	const nodes = await fsOf(env).list(prefix);
+	const small = await fsOf(env).readSmall(prefix, SMALL_FILE, SMALL_TOTAL);
 	const files = new Map(small.map(file => [file.path, unb64(file.base64)]));
 	const mem = new MemFs(nodes, files);
 	mem.env = {};
@@ -585,16 +738,16 @@ export async function loadMem(env, prefix) {
 export async function flush(env, mem) {
 	for (const op of mem.ops) {
 		if (op.op === "unlink") {
-			try { await env.FS.unlink(op.path); } catch { /* already gone */ }
-		} else if (op.op === "link") await env.FS.link(op.from, op.to);
-		else if (op.op === "copy") await env.FS.link(op.from, op.to);
-		else if (op.op === "chmod") await env.FS.chmod(op.path, op.mode);
-		else if (op.op === "mkdir") await env.FS.mkdir(op.path, op.mode);
+			try { await fsOf(env).unlink(op.path); } catch { /* already gone */ }
+		} else if (op.op === "link") await fsOf(env).link(op.from, op.to);
+		else if (op.op === "copy") await fsOf(env).link(op.from, op.to);
+		else if (op.op === "chmod") await fsOf(env).chmod(op.path, op.mode);
+		else if (op.op === "mkdir") await fsOf(env).mkdir(op.path, op.mode);
 		else if (op.op === "write") {
 			const bytes = unb64(op.base64);
-			const blob = await env.FS.begin();
-			await env.FS.writeChunk(blob, 0, op.base64);
-			await env.FS.finish(op.path, blob, op.mode, bytes.length);
+			const blob = await fsOf(env).begin();
+			await fsOf(env).writeChunk(blob, 0, op.base64);
+			await fsOf(env).finish(op.path, blob, op.mode, bytes.length);
 		}
 	}
 	mem.ops.length = 0;
@@ -638,20 +791,20 @@ async function runLifecycle(env, prefix, pkgDir, command, envVars) {
 
 async function linkBins(env, prefix, pkgDir, bins) {
 	const binDir = `${prefix}/bin`;
-	await env.FS.mkdir(binDir, 0o755);
+	await fsOf(env).mkdir(binDir, 0o755);
 	const entries = typeof bins === "string" ? { [posix.basename(pkgDir)]: bins } : bins || {};
 	for (const [name, rel] of Object.entries(entries)) {
 		const dest = `${binDir}/${name}`;
 		const target = posix.relative(binDir, posix.join(pkgDir, rel));
-		try { await env.FS.unlink(dest); } catch { /* fresh */ }
-		await env.FS.symlink(dest, target);
+		try { await fsOf(env).unlink(dest); } catch { /* fresh */ }
+		await fsOf(env).symlink(dest, target);
 	}
 }
 
 async function installGlobal(env, req, log) {
 	const prefix = req.prefix;
 	const modules = `${prefix}/lib/node_modules`;
-	await env.FS.mkdir(modules, 0o755);
+	await fsOf(env).mkdir(modules, 0o755);
 	const specs = req.args;
 	if (!specs.length) return { code: 1, stdout: "", stderr: "npm install -g: missing package\n" };
 	const planned = [];

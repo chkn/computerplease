@@ -9,7 +9,8 @@ import { CA_CERT_PEM } from "./leaf-cert";
 import { ProgramVolume } from "./program-disk";
 import { SwapDisk, swapStats } from "./swap-disk";
 import { hostBridge, hostCommands, runHostJob, type HostBridge } from "./host";
-import { PackageMount, packageStub } from "./host/runtime/mount";
+import { preparePackageMount } from "./host/runtime/mount";
+import { dispatch } from "./host/runtime/r2fs";
 import type { Env } from "./index";
 
 if (!("location" in globalThis)) {
@@ -222,7 +223,7 @@ async function boot(ctx: DurableObjectState, env: Env) {
 			await programs.drive(provision(vm, controller.signal, swapSetup(cfg)));
 			if (swap) swaps.set(vm, swap);
 			mark(t0, "guest provisioned");
-			await vm.mount("/home/user/.local", new PackageMount(packageStub(env, ctx.id.toString())), { timeout: 30_000, requestTimeout: 60_000 });
+			await vm.mount("/home/user/.local", await preparePackageMount(env.PACKAGES), { timeout: 30_000, requestTimeout: 60_000 });
 			mark(t0, "package prefix mounted");
 			volumes.set(vm, programs);
 			if (net) networks.set(vm, net);
@@ -465,7 +466,6 @@ export class VM extends DurableObject<Env> {
 		await this.#stopping;
 		this.#guest = undefined;
 		await this.ctx.storage.deleteAlarm();
-		await packageStub(this.env, this.ctx.id.toString()).wipe().catch(() => {});
 		for (let attempt = 1; ; attempt++) {
 			try {
 				await this.ctx.storage.deleteAll();
@@ -478,6 +478,10 @@ export class VM extends DurableObject<Env> {
 	}
 	/** One guest invocation of a host command (host/bridge.ts). */
 	runHostJob(token: string) { return runHostJob(token); }
+	/** Shared R2 package tree. Dynamic Workers call this while runHostJob is awaiting them. */
+	pkg(op: string, payload?: Record<string, unknown>) {
+		return dispatch(this.env.PACKAGES, op, payload ?? {});
+	}
 	async alarm() {
 		const now = Date.now();
 		for (const session of this.#sessions) {
