@@ -178,8 +178,6 @@ export function isClaudeVersionArgs(args: string[]) {
 		&& (args[0] === "--version" || args[0] === "-v" || args[0] === "-V");
 }
 
-const DYNAMIC_CLOSURE_LIMIT = 3_000_000;
-
 function addStaticClosure(by: Map<string, ClaudeModule>, seed: string, into: Set<string>) {
 	const stack = [seed];
 	while (stack.length) {
@@ -198,37 +196,72 @@ function closureBytes(by: Map<string, ClaudeModule>, keys: Set<string>) {
 	return bytes;
 }
 
+/** Stay under the Dynamic Worker's 64 MiB code limit after the tls/fs shims. */
+const GRAPH_BUDGET = 66_000_000;
+
 /**
- * --version loads the startup imports only. Anything else also loads main()
- * and small dynamically imported closures. The big command chunks stay out:
- * a 34 MiB graph already fits, and the whole 70 MiB graph does not need to.
+ * --version loads the startup imports only. Any other command follows dynamic
+ * imports until the worker code budget is full. A chunk left out fails later
+ * as "Module not found".
  */
 export function selectClaudeModules(manifest: ClaudeManifest, args: string[]) {
 	const by = new Map(manifest.modules.map(mod => [mod.key, mod]));
 	const version = isClaudeVersionArgs(args);
 	const seen = new Set<string>();
 	addStaticClosure(by, manifest.entry, seen);
-	if (!version) {
-		for (const main of manifest.mains) addStaticClosure(by, main, seen);
-		let grew = true;
-		while (grew) {
-			grew = false;
-			const dynamic: string[] = [];
-			for (const key of seen) {
-				for (const dep of by.get(key)?.dynamic ?? []) if (by.has(dep) && !seen.has(dep)) dynamic.push(dep);
-			}
-			for (const dep of dynamic) {
-				const extra = new Set<string>();
-				addStaticClosure(by, dep, extra);
-				let extraBytes = 0;
-				for (const key of extra) if (!seen.has(key)) extraBytes += by.get(key)?.bytes ?? 0;
-				if (extraBytes > DYNAMIC_CLOSURE_LIMIT) continue;
-				for (const key of extra) seen.add(key);
-				grew = true;
-			}
+	if (version) return { keys: [...seen], bytes: closureBytes(by, seen), version };
+	for (const main of manifest.mains) addStaticClosure(by, main, seen);
+	let bytes = closureBytes(by, seen);
+	const staticMemo = new Map<string, string[]>();
+	const closure = (seed: string) => {
+		const hit = staticMemo.get(seed);
+		if (hit) return hit;
+		const local = new Set<string>();
+		const out: string[] = [];
+		const stack = [seed];
+		while (stack.length) {
+			const key = stack.pop();
+			if (!key || local.has(key) || !by.has(key)) continue;
+			local.add(key);
+			out.push(key);
+			const deps = by.get(key)?.imports;
+			if (deps) for (const dep of deps) stack.push(dep);
 		}
+		staticMemo.set(seed, out);
+		return out;
+	};
+	const pending = new Set<string>();
+	const consider = (key: string) => {
+		for (const dep of by.get(key)?.dynamic ?? []) if (by.has(dep) && !seen.has(dep)) pending.add(dep);
+	};
+	for (const key of seen) consider(key);
+	while (pending.size) {
+		let bestBytes = Infinity;
+		let bestExtra: string[] | null = null;
+		let bestDep = "";
+		for (const dep of pending) {
+			if (seen.has(dep)) continue;
+			const extra: string[] = [];
+			let extraBytes = 0;
+			for (const key of closure(dep)) {
+				if (seen.has(key)) continue;
+				extra.push(key);
+				extraBytes += by.get(key)?.bytes ?? 0;
+			}
+			if (bytes + extraBytes > GRAPH_BUDGET || extraBytes >= bestBytes) continue;
+			bestBytes = extraBytes;
+			bestExtra = extra;
+			bestDep = dep;
+		}
+		if (!bestExtra) break;
+		pending.delete(bestDep);
+		for (const key of bestExtra) {
+			seen.add(key);
+			consider(key);
+		}
+		bytes += bestBytes;
 	}
-	return { keys: [...seen], bytes: closureBytes(by, seen), version };
+	return { keys: [...seen], bytes, version };
 }
 
 export function tlsShim() {
@@ -251,7 +284,12 @@ export function claudePrelude(args: string[]) {
 import __cpTls from "./cp-tls.js";
 globalThis.__cpOut = [];
 globalThis.__cpErr = [];
-const take = (buf, chunk) => { buf.push(typeof chunk === "string" ? chunk : ""); return true; };
+const take = (buf, chunk) => {
+  if (typeof chunk === "string") buf.push(chunk);
+  else if (chunk instanceof Uint8Array) buf.push(new TextDecoder().decode(chunk));
+  else if (chunk != null) buf.push(String(chunk));
+  return true;
+};
 try { process.stdout.write = (chunk) => take(globalThis.__cpOut, chunk); } catch (e) {}
 try { process.stderr.write = (chunk) => take(globalThis.__cpErr, chunk); } catch (e) {}
 console.log = (...a) => { globalThis.__cpOut.push(a.map(String).join(" ") + "\\n"); };

@@ -81,7 +81,7 @@ const manifest = {
 };
 check("version stays small", selectClaudeModules(manifest, ["--version"]).keys.length === 2);
 const help = selectClaudeModules(manifest, ["--help"]);
-check("help includes main", help.keys.includes("chunk-main.js") && help.keys.includes("chunk-small.js") && !help.keys.includes("chunk-huge.js"));
+check("help includes main", help.keys.includes("chunk-main.js") && help.keys.includes("chunk-small.js") && help.keys.includes("chunk-huge.js"));
 
 check("crypto import retarget", retargetNodeBuiltins('import{randomUUID as jbe}from"crypto";import Q from"ws";import{rootCertificates}from"tls";') === 'import{randomUUID as jbe}from"./cp-crypto.js";import Q from"./ws.js";import{rootCertificates}from"./cp-tls.js";');
 check("tls roots", (tlsShim().match(/-----BEGIN CERTIFICATE-----/g) || []).length > 100);
