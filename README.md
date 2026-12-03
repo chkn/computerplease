@@ -64,7 +64,7 @@ unkernel supports one live kernel per isolate thread. The running guest holds a 
 
 You need Node 24+, npm, Go 1.27+, Python 3.11+, OpenSSH, curl, and `mke2fs` from e2fsprogs. On macOS, `brew install e2fsprogs` is enough: Homebrew keeps that binary off `PATH`, and `prepare:demo` looks it up in the Homebrew prefix. Set `MKE2FS` if the binary lives somewhere else.
 
-You also need the Alpine guest image at `image/alpine-ssh.erofs`. That file is not in this repo (it’s large). Build it with the steps in [Rebuild the Alpine image](#rebuild-the-alpine-image), or copy one you’ve already built into that path.
+You also need the Alpine guest image at `image/alpine-ssh.erofs` before `prepare:demo`. That file is not in this repo. Build it on Linux with the steps in [Rebuild the Alpine image](#rebuild-the-alpine-image) (Node 24, Zig 0.16, and the unkernel distro tools). That build does not run on macOS; copy `image/alpine-ssh.erofs` over after you build it on Linux. `npm run dev` also needs `kernel/unkernel-swap.wasm`, which is built the same way ([Rebuild the swap-enabled kernel](#rebuild-the-swap-enabled-kernel)).
 
 ```sh
 npm ci

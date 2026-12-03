@@ -61,6 +61,14 @@ def find_mke2fs():
         "Or set MKE2FS to the binary.")
 
 mkfs = find_mke2fs()
+alpine = worker / "image" / "alpine-ssh.erofs"
+if not alpine.is_file():
+    raise SystemExit(
+        "image/alpine-ssh.erofs is missing. It is not in git.\n"
+        "Build it on Linux (Node 24, Zig 0.16, unkernel distro tools) with the\n"
+        "steps in README.md under \"Rebuild the Alpine image\". That build does\n"
+        "not run on macOS; copy the file into image/ after building it elsewhere.\n"
+        "wrangler dev also needs kernel/unkernel-swap.wasm (kernel/README-swap.md).")
 env = dict(os.environ, GOOS="js", GOARCH="wasm", GOTELEMETRY="off",
            GOPATH=str(build / "gopath"), GOCACHE=str(build / "gocache"))
 subprocess.run([go, "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w",
