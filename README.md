@@ -62,7 +62,7 @@ unkernel supports one live kernel per isolate thread. The running guest holds a 
 
 ## Run it locally
 
-You need Node 24+, npm, Go 1.27+, Python 3.11+, OpenSSH, curl, and `mke2fs` from e2fsprogs. On macOS with Homebrew e2fsprogs, set `MKE2FS="$(brew --prefix e2fsprogs)/sbin/mke2fs"`.
+You need Node 24+, npm, Go 1.27+, Python 3.11+, OpenSSH, curl, and `mke2fs` from e2fsprogs. On macOS, `brew install e2fsprogs` is enough: Homebrew keeps that binary off `PATH`, and `prepare:demo` looks it up in the Homebrew prefix. Set `MKE2FS` if the binary lives somewhere else.
 
 You also need the Alpine guest image at `image/alpine-ssh.erofs`. That file is not in this repo (it’s large). Build it with the steps in [Rebuild the Alpine image](#rebuild-the-alpine-image), or copy one you’ve already built into that path.
 
