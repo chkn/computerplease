@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { cryptoShim, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, selectClaudeModules, tlsShim } from "../src/host/runtime/bunfs-graph.ts";
+import { cryptoShim, fsPromisesShim, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, selectClaudeModules, tlsShim } from "../src/host/runtime/bunfs-graph.ts";
 import { closeNpmWrites, isPackageWrite, npmWriteAllowed, openNpmWrites } from "../src/host/runtime/write-gate.ts";
 
 let failed = 0;
@@ -86,6 +86,7 @@ check("help includes main", help.keys.includes("chunk-main.js") && help.keys.inc
 check("crypto import retarget", retargetNodeBuiltins('import{randomUUID as jbe}from"crypto";import Q from"ws";import{rootCertificates}from"tls";') === 'import{randomUUID as jbe}from"./cp-crypto.js";import Q from"./ws.js";import{rootCertificates}from"./cp-tls.js";');
 check("tls roots", (tlsShim().match(/-----BEGIN CERTIFICATE-----/g) || []).length > 100);
 check("bun dir", retargetNodeBuiltins("FP(import.meta.dir,a);q(import.meta.dirname)") === "FP((import.meta.dirname||\"/home/user/.claude\"),a);q(import.meta.dirname)");
+check("fs promises chown", fsPromisesShim().includes("chown"));
 const dir = mkdtempSync(join(tmpdir(), "cp-crypto-"));
 const file = join(dir, "cp-crypto.js");
 writeFileSync(file, cryptoShim());
