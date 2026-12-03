@@ -282,6 +282,7 @@ export default api;
 export function claudePrelude(args: string[]) {
 	return `
 import __cpTls from "./cp-tls.js";
+import * as __cpCryptoMod from "./cp-crypto.js";
 globalThis.__cpOut = [];
 globalThis.__cpErr = [];
 const take = (buf, chunk) => {
@@ -308,10 +309,36 @@ function __cpUuid() {
   const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) + "-" + hex.slice(16, 20) + "-" + hex.slice(20);
 }
+function __cpRsaAlgorithm(algorithm, fallbackHash) {
+  const fallback = fallbackHash || "SHA-256";
+  if (typeof algorithm === "string") {
+    if (algorithm === "RSASSA-PKCS1-v1_5" || algorithm === "RSA-PSS" || algorithm === "RSA-OAEP")
+      return { name: algorithm, hash: { name: fallback } };
+    return algorithm;
+  }
+  if (!algorithm || typeof algorithm !== "object") return algorithm;
+  const name = algorithm.name;
+  const rsa = name === "RSASSA-PKCS1-v1_5" || name === "RSA-PSS" || name === "RSA-OAEP";
+  let hash = algorithm.hash;
+  if (typeof hash === "string") hash = { name: hash };
+  if (rsa && !hash) hash = { name: fallback };
+  if (hash !== algorithm.hash) return Object.assign({}, algorithm, { hash });
+  return algorithm;
+}
+const __cpSubtle = globalThis.crypto.subtle;
+const __cpImportKey = __cpSubtle.importKey.bind(__cpSubtle);
+const __cpVerify = __cpSubtle.verify.bind(__cpSubtle);
+const __cpSign = __cpSubtle.sign.bind(__cpSubtle);
+const __cpGenerateKey = __cpSubtle.generateKey.bind(__cpSubtle);
+__cpSubtle.importKey = (format, keyData, algorithm, extractable, usages) => __cpImportKey(format, keyData, __cpRsaAlgorithm(algorithm), extractable, usages);
+__cpSubtle.verify = (algorithm, key, signature, data) => __cpVerify(__cpRsaAlgorithm(algorithm, key && key.algorithm && key.algorithm.hash && key.algorithm.hash.name), key, signature, data);
+__cpSubtle.sign = (algorithm, key, data) => __cpSign(__cpRsaAlgorithm(algorithm, key && key.algorithm && key.algorithm.hash && key.algorithm.hash.name), key, data);
+__cpSubtle.generateKey = (algorithm, extractable, usages) => __cpGenerateKey(__cpRsaAlgorithm(algorithm), extractable, usages);
 globalThis.__cpCrypto = new Proxy(globalThis.crypto, {
   get(target, prop, receiver) {
     if (prop === "randomUUID") return __cpUuid;
     if (prop === "getRandomValues") return __cpFill;
+    if (prop === "subtle") return __cpSubtle;
     return Reflect.get(target, prop, receiver);
   },
 });
@@ -319,6 +346,7 @@ import { createRequire as __cpCreateRequire } from "node:module";
 const __cpNodeRequire = __cpCreateRequire("/");
 globalThis.__cpBunRequire = (id) => {
   if (id === "tls" || id === "node:tls") return __cpTls;
+  if (id === "crypto" || id === "node:crypto") return __cpCryptoMod;
   if (typeof id === "string" && id.includes("/$bunfs/")) return "\\n";
   const spec = typeof id === "string" && id.startsWith("./") ? id.slice(2) : id;
   try { return __cpNodeRequire(spec); }
@@ -471,17 +499,133 @@ export function timingSafeEqual(a, b) {
 function unsupported(name) {
   return () => { throw new Error("crypto." + name + " is not available in this worker"); };
 }
+import { createRequire as __cpCryptoRequire } from "node:module";
+const nodeCrypto = __cpCryptoRequire("/")("crypto");
+function readDerLen(buf, off) {
+  let len = buf[off];
+  if ((len & 128) === 0) return [len, off + 1];
+  const n = len & 127;
+  let value = 0;
+  for (let i = 0; i < n; i++) value = value * 256 + buf[off + 1 + i];
+  return [value, off + 1 + n];
+}
+function certParts(raw) {
+  const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  if (bytes[0] !== 0x30) return null;
+  let [, cursor] = readDerLen(bytes, 1);
+  if (bytes[cursor] !== 0x30) return null;
+  const tbsStart = cursor;
+  const [tbsLen, tbsContent] = readDerLen(bytes, cursor + 1);
+  const tbsEnd = tbsContent + tbsLen;
+  cursor = tbsEnd;
+  if (bytes[cursor] !== 0x30) return null;
+  const [algLen, algContent] = readDerLen(bytes, cursor + 1);
+  const alg = bytes.subarray(cursor, algContent + algLen);
+  cursor = algContent + algLen;
+  if (bytes[cursor] !== 0x03) return null;
+  const [sigLen, sigContent] = readDerLen(bytes, cursor + 1);
+  return { tbs: bytes.subarray(tbsStart, tbsEnd), alg, sig: bytes.subarray(sigContent + 1, sigContent + sigLen) };
+}
+function hashForAlg(alg) {
+  const hex = Buffer.from(alg).toString("hex");
+  if (hex.includes("2a864886f70d01010d")) return "SHA512";
+  if (hex.includes("2a864886f70d01010c")) return "SHA384";
+  if (hex.includes("2a864886f70d01010b")) return "SHA256";
+  if (hex.includes("2a864886f70d010105")) return "SHA1";
+  if (hex.includes("2a8648ce3d040304")) return "SHA512";
+  if (hex.includes("2a8648ce3d040303")) return "SHA384";
+  if (hex.includes("2a8648ce3d040302")) return "SHA256";
+  return "SHA256";
+}
+function derElement(buf, off) {
+  const tag = buf[off];
+  const [len, content] = readDerLen(buf, off + 1);
+  return { tag, start: off, content, end: content + len };
+}
+function derChildren(buf, el) {
+  const out = [];
+  let cursor = el.content;
+  while (cursor < el.end) {
+    const child = derElement(buf, cursor);
+    out.push(child);
+    cursor = child.end;
+  }
+  return out;
+}
+function pemToDer(input) {
+  if (Buffer.isBuffer(input) && input[0] === 0x30) return input;
+  const text = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
+  return Buffer.from(text.replace(/-----[^-]+-----/g, "").replace(/\\s+/g, ""), "base64");
+}
+function timeFromDer(buf, el) {
+  const text = buf.subarray(el.content, el.end).toString("ascii").replace(/Z$/, "");
+  const year = el.tag === 0x17 ? (Number(text.slice(0, 2)) >= 50 ? "19" : "20") + text.slice(0, 2) : text.slice(0, 4);
+  const rest = el.tag === 0x17 ? text.slice(2) : text.slice(4);
+  const iso = year + "-" + rest.slice(0, 2) + "-" + rest.slice(2, 4) + "T" + rest.slice(4, 6) + ":" + rest.slice(6, 8) + ":" + rest.slice(8, 10) + "Z";
+  return new Date(iso).toUTCString();
+}
+function parseCertificate(input) {
+  const raw = pemToDer(input);
+  const root = derElement(raw, 0);
+  const top = derChildren(raw, root);
+  const tbs = top[0];
+  const tbsParts = derChildren(raw, tbs);
+  let index = tbsParts[0] && tbsParts[0].tag === 0xa0 ? 1 : 0;
+  index += 2;
+  const issuer = tbsParts[index];
+  const validity = derChildren(raw, tbsParts[index + 1]);
+  const subject = tbsParts[index + 2];
+  const spki = tbsParts[index + 3];
+  return {
+    raw,
+    tbs: raw.subarray(tbs.start, tbs.end),
+    alg: raw.subarray(top[1].start, top[1].end),
+    sig: raw.subarray(top[2].content + (raw[top[2].content] === 0x30 ? 0 : 1), top[2].end),
+    issuer: raw.subarray(issuer.start, issuer.end).toString("hex"),
+    subject: raw.subarray(subject.start, subject.end).toString("hex"),
+    validFrom: timeFromDer(raw, validity[0]),
+    validTo: timeFromDer(raw, validity[1]),
+    spki: raw.subarray(spki.start, spki.end),
+  };
+}
+export class X509Certificate {
+  constructor(input) {
+    const parsed = parseCertificate(input);
+    this.raw = parsed.raw;
+    this.subject = parsed.subject;
+    this.issuer = parsed.issuer;
+    this.validFrom = parsed.validFrom;
+    this.validTo = parsed.validTo;
+    this.fingerprint256 = nodeCrypto.createHash("sha256").update(parsed.raw).digest("hex").toUpperCase().replace(/../g, (byte) => byte + ":").slice(0, -1);
+    this.publicKey = nodeCrypto.createPublicKey({ key: parsed.spki, format: "der", type: "spki" });
+    this.#tbs = parsed.tbs;
+    this.#alg = parsed.alg;
+    this.#sig = parsed.sig;
+  }
+  #tbs; #alg; #sig;
+  checkIssued(issuer) { return this.issuer === issuer.subject; }
+  verify(publicKey) {
+    try {
+      const verifier = nodeCrypto.createVerify(hashForAlg(this.#alg));
+      verifier.update(this.#tbs);
+      return verifier.verify(publicKey, this.#sig);
+    } catch (error) {
+      return false;
+    }
+  }
+}
+export const createPublicKey = nodeCrypto.createPublicKey.bind(nodeCrypto);
+export const createPrivateKey = nodeCrypto.createPrivateKey.bind(nodeCrypto);
+export const createVerify = nodeCrypto.createVerify.bind(nodeCrypto);
+export const createSign = nodeCrypto.createSign.bind(nodeCrypto);
+export const sign = typeof nodeCrypto.sign === "function" ? nodeCrypto.sign.bind(nodeCrypto) : unsupported("sign");
+export const verify = typeof nodeCrypto.verify === "function" ? nodeCrypto.verify.bind(nodeCrypto) : unsupported("verify");
 export const createHmac = unsupported("createHmac");
 export const createCipheriv = unsupported("createCipheriv");
 export const createDecipheriv = unsupported("createDecipheriv");
-export const createPrivateKey = unsupported("createPrivateKey");
-export const createPublicKey = unsupported("createPublicKey");
 export const generateKeyPairSync = unsupported("generateKeyPairSync");
 export const scrypt = unsupported("scrypt");
 export const scryptSync = unsupported("scryptSync");
-export const sign = unsupported("sign");
-export const verify = unsupported("verify");
-export const X509Certificate = unsupported("X509Certificate");
 `;
 }
 
