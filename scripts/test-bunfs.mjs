@@ -85,6 +85,7 @@ check("help includes main", help.keys.includes("chunk-main.js") && help.keys.inc
 
 check("crypto import retarget", retargetNodeBuiltins('import{randomUUID as jbe}from"crypto";import Q from"ws";import{rootCertificates}from"tls";') === 'import{randomUUID as jbe}from"./cp-crypto.js";import Q from"./ws.js";import{rootCertificates}from"./cp-tls.js";');
 check("tls roots", (tlsShim().match(/-----BEGIN CERTIFICATE-----/g) || []).length > 100);
+check("bun dir", retargetNodeBuiltins("FP(import.meta.dir,a);q(import.meta.dirname)") === "FP((import.meta.dirname||\"/home/user/.claude\"),a);q(import.meta.dirname)");
 const dir = mkdtempSync(join(tmpdir(), "cp-crypto-"));
 const file = join(dir, "cp-crypto.js");
 writeFileSync(file, cryptoShim());

@@ -512,7 +512,10 @@ export function retargetNodeBuiltins(source: string) {
 		.replaceAll('from"ws"', 'from"./ws.js"')
 		.replaceAll('import("ws")', 'import("./ws.js")')
 		.replaceAll("import.meta.require", "globalThis.__cpBunRequire")
-		.replaceAll("globalThis.crypto", "globalThis.__cpCrypto");
+		.replaceAll("globalThis.crypto", "globalThis.__cpCrypto")
+		// Bun's import.meta.dir is missing here. A builtin plugin passes it as
+		// hooksModule.folder, and path.join throws when that value is undefined.
+		.replace(/import\.meta\.dir\b/g, "(import.meta.dirname||\"/home/user/.claude\")");
 }
 
 export function claudeLauncher(entry: string) {
