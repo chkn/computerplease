@@ -3,7 +3,7 @@
 // argv, cwd, uid, stdin and stdout over vsock (port 1020) to a handler.
 //
 // The handler is called on the kernel's vsock path, where Worker I/O (fetch,
-// RPC, AI) cannot start, and the kernel only makes progress while some live
+// RPC, Dynamic Workers) cannot start, and the kernel only makes progress while some live
 // request drives it. So each invocation runs as its own request to this
 // object: GuestSession.read() (which always runs while a terminal is open)
 // starts a self-RPC, VM.runHostJob(), that owns the command until it exits.
@@ -21,6 +21,8 @@ export interface HostTools {
 	vm(): KernelInstance | undefined;
 	storage: DurableObjectStorage;
 	env: Env;
+	/** This tenant Durable Object's id, for the per-machine package store. */
+	id: string;
 }
 
 /** Runs once per guest process; resolves with its exit status. */
@@ -42,7 +44,7 @@ export class HostBridge {
 	#vm?: KernelInstance;
 	readonly tools: HostTools;
 	constructor(private ctx: DurableObjectState, env: Env) {
-		this.tools = { vm: () => this.#vm, storage: ctx.storage, env };
+		this.tools = { vm: () => this.#vm, storage: ctx.storage, env, id: ctx.id.toString() };
 	}
 	attach(vm: KernelInstance) {
 		this.#vm = vm;

@@ -9,6 +9,7 @@ import { CA_CERT_PEM } from "./leaf-cert";
 import { ProgramVolume } from "./program-disk";
 import { SwapDisk, swapStats } from "./swap-disk";
 import { hostBridge, hostCommands, runHostJob, type HostBridge } from "./host";
+import { PackageMount, packageStub } from "./host/runtime/mount";
 import type { Env } from "./index";
 
 if (!("location" in globalThis)) {
@@ -25,8 +26,8 @@ export interface ShellOptions {
 }
 
 const welcome = "Welcome to your Alpine VM. Your SSH key opens this same persistent disk.\r\n" +
-	"Try: agent \"create hello.py that prints the date and run it\"  (agent -c continues)\r\n" +
-	"The agent runs on Workers AI outside this VM. No API key needed.\r\n";
+	"npm, node, and python run in Dynamic Workers. Global packages install to ~/.local.\r\n" +
+	"Try: npm install -g <package>    then run its bin from ~/.local/bin\r\n";
 
 // unkernel supports one running kernel per thread. Cloudflare may place
 // several VM objects in one JS isolate. Keep only capacity metadata here.
@@ -221,6 +222,8 @@ async function boot(ctx: DurableObjectState, env: Env) {
 			await programs.drive(provision(vm, controller.signal, swapSetup(cfg)));
 			if (swap) swaps.set(vm, swap);
 			mark(t0, "guest provisioned");
+			await vm.mount("/home/user/.local", new PackageMount(packageStub(env, ctx.id.toString())), { timeout: 30_000, requestTimeout: 60_000 });
+			mark(t0, "package prefix mounted");
 			volumes.set(vm, programs);
 			if (net) networks.set(vm, net);
 			host.attach(vm);
@@ -292,6 +295,12 @@ CA
 			cat /etc/ssl/computerplease-ca.pem >> /etc/ssl/certs/ca-certificates.crt
 		fi
 		chmod 644 /etc/ssl/computerplease-ca.pem
+		mkdir -p /home/user/.local
+		chown user:user /home/user/.local
+		touch /home/user/.profile /home/user/.bashrc
+		grep -q '.local/bin' /home/user/.profile || printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> /home/user/.profile
+		grep -q '.local/bin' /home/user/.bashrc || printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> /home/user/.bashrc
+		chown user:user /home/user/.profile /home/user/.bashrc
 		${swapLines}
 	`], { user: "root", signal, timeout: 5500 });
 	if (result.exitCode !== 0) throw new Error("Persistent guest setup failed");
@@ -456,6 +465,7 @@ export class VM extends DurableObject<Env> {
 		await this.#stopping;
 		this.#guest = undefined;
 		await this.ctx.storage.deleteAlarm();
+		await packageStub(this.env, this.ctx.id.toString()).wipe().catch(() => {});
 		for (let attempt = 1; ; attempt++) {
 			try {
 				await this.ctx.storage.deleteAll();

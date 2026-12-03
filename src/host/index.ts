@@ -1,11 +1,14 @@
-import { agent } from "./agent";
+import { node, npm, pythonCommand } from "./runtime/commands";
 import { HostBridge, type HostCommandFactory } from "./bridge";
 import type { Env } from "../index";
 export { HostBridge, runHostJob } from "./bridge";
 
 /** Guest command name -> implementation. One file per command. */
 export const hostCommands: Record<string, HostCommandFactory> = {
-	agent,
+	npm,
+	node,
+	python: pythonCommand,
+	python3: pythonCommand,
 };
 
 const bridges = new WeakMap<DurableObjectState, HostBridge>();

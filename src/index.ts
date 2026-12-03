@@ -3,17 +3,20 @@ import { adminResponse } from "./admin";
 import { serve, sourceIP, websocketWire } from "./gateway";
 import { siteResponse } from "./site";
 import { VM } from "./tenant";
+import type { WorkerLoader } from "./host/runtime/dynamic";
+import type { PackageStore } from "./host/runtime/package-store";
 
 export { Admission, VM };
+export { PackageStore } from "./host/runtime/package-store";
 export interface Env {
 	VM: DurableObjectNamespace<VM>;
 	ADMISSION: DurableObjectNamespace<Admission>;
+	PACKAGES: DurableObjectNamespace<PackageStore>;
+	LOADER: WorkerLoader;
 	ASSETS: Fetcher;
 	GATEWAY_HOST_KEY: string;
 	MITM_CA_KEY: string;
 	ADMIN_TOKEN?: string;
-	AI: Ai;
-	AGENT_MODEL?: string;
 	SWAP_MODE?: string;
 	GUEST_MEMORY_MIB?: string;
 	SWAP_MIB?: string;

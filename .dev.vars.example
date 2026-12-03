@@ -2,7 +2,6 @@
 #   npx wrangler secret put GATEWAY_HOST_KEY
 #   npx wrangler secret put MITM_CA_KEY
 #   npx wrangler secret put ADMIN_TOKEN
-#   npx wrangler secret put AGENT_MODEL
 
 # Required. Base64 of the SSH gateway host *private* key
 # (the output of: base64 < .local/production/host).
@@ -15,7 +14,3 @@ MITM_CA_KEY=
 
 # Optional. Bearer token for the /admin/* endpoints.
 ADMIN_TOKEN=
-
-# Optional. Workers AI model id. Defaults to
-# @cf/deepseek-ai/deepseek-v4.1-flash-1017
-# AGENT_MODEL=
