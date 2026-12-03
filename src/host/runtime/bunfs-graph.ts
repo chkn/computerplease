@@ -1,4 +1,6 @@
 
+import { CA_ROOTS } from "./ca-roots.js";
+
 /** Bun standalone trailer. The 32 bytes before it are the Offsets struct. */
 const TRAILER = new TextEncoder().encode("\n---- Bun! ----\n");
 const RECORD = 52;
@@ -229,8 +231,24 @@ export function selectClaudeModules(manifest: ClaudeManifest, args: string[]) {
 	return { keys: [...seen], bytes: closureBytes(by, seen), version };
 }
 
+export function tlsShim() {
+	return `
+import * as tls from "node:tls";
+export const rootCertificates = ${JSON.stringify(CA_ROOTS)};
+export function getCACertificates() { return rootCertificates; }
+export const TLSSocket = tls.TLSSocket;
+export const connect = tls.connect;
+export const createSecureContext = tls.createSecureContext;
+export const checkServerIdentity = tls.checkServerIdentity;
+export const createServer = tls.createServer;
+const api = { ...tls, rootCertificates, getCACertificates };
+export default api;
+`;
+}
+
 export function claudePrelude(args: string[]) {
 	return `
+import __cpTls from "./cp-tls.js";
 globalThis.__cpOut = [];
 globalThis.__cpErr = [];
 const take = (buf, chunk) => { buf.push(typeof chunk === "string" ? chunk : ""); return true; };
@@ -262,6 +280,7 @@ globalThis.__cpCrypto = new Proxy(globalThis.crypto, {
 import { createRequire as __cpCreateRequire } from "node:module";
 const __cpNodeRequire = __cpCreateRequire("/");
 globalThis.__cpBunRequire = (id) => {
+  if (id === "tls" || id === "node:tls") return __cpTls;
   if (typeof id === "string" && id.includes("/$bunfs/")) return "\\n";
   const spec = typeof id === "string" && id.startsWith("./") ? id.slice(2) : id;
   try { return __cpNodeRequire(spec); }
@@ -486,6 +505,8 @@ export function retargetNodeBuiltins(source: string) {
 	return source
 		.replaceAll('from"crypto"', 'from"./cp-crypto.js"')
 		.replaceAll('from"node:crypto"', 'from"./cp-crypto.js"')
+		.replaceAll('from"node:tls"', 'from"./cp-tls.js"')
+		.replaceAll('from"tls"', 'from"./cp-tls.js"')
 		.replaceAll('from"fs/promises"', 'from"./cp-fs-promises.js"')
 		.replaceAll('from"fs"', 'from"./cp-fs.js"')
 		.replaceAll('from"ws"', 'from"./ws.js"')

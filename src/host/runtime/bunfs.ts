@@ -5,7 +5,7 @@ import {
 } from "./bunfs-graph";
 
 export {
-	claudeLauncher, claudePrelude, cryptoShim, fsPromisesShim, fsShim, isClaudeVersionArgs, moduleKey, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, wsShim,
+	claudeLauncher, claudePrelude, cryptoShim, fsPromisesShim, fsShim, isClaudeVersionArgs, moduleKey, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, tlsShim, wsShim,
 	selectClaudeModules, sourcesToModules, walkBunGraph, workerModuleName,
 } from "./bunfs-graph";
 export type { BunGraph, BunModule, ByteSource, ClaudeManifest, ClaudeModule } from "./bunfs-graph";

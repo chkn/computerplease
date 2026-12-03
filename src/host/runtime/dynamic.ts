@@ -2,7 +2,7 @@ import runnerSource from "./runner.worker.js";
 import pythonSource from "./python.worker.py";
 import { NPM_PREFIX } from "./prefix";
 import type { Env } from "../../index";
-import { claudeLauncher, claudePrelude, cryptoShim, fsPromisesShim, fsShim, readClaudeSources, selectClaudeModules, sourcesToModules, wsShim, type ClaudeManifest } from "./bunfs";
+import { claudeLauncher, claudePrelude, cryptoShim, fsPromisesShim, fsShim, readClaudeSources, selectClaudeModules, sourcesToModules, tlsShim, wsShim, type ClaudeManifest } from "./bunfs";
 
 export interface WorkerLoader {
 	load(code: WorkerCode): WorkerStub;
@@ -249,6 +249,7 @@ export async function runLinkedClaude(env: Env, manifest: ClaudeManifest, args: 
 			modules: {
 				...sourcesToModules(sources),
 				"cp-crypto.js": cryptoShim(),
+				"cp-tls.js": tlsShim(),
 				"cp-fs.js": fsShim(),
 				"cp-fs-promises.js": fsPromisesShim(),
 				"ws.js": wsShim(),

@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { cryptoShim, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, selectClaudeModules } from "../src/host/runtime/bunfs-graph.ts";
+import { cryptoShim, parseBunGraph, retargetNodeBuiltins, rewriteBunModule, selectClaudeModules, tlsShim } from "../src/host/runtime/bunfs-graph.ts";
 import { closeNpmWrites, isPackageWrite, npmWriteAllowed, openNpmWrites } from "../src/host/runtime/write-gate.ts";
 
 let failed = 0;
@@ -83,7 +83,8 @@ check("version stays small", selectClaudeModules(manifest, ["--version"]).keys.l
 const help = selectClaudeModules(manifest, ["--help"]);
 check("help includes main", help.keys.includes("chunk-main.js") && help.keys.includes("chunk-small.js") && !help.keys.includes("chunk-huge.js"));
 
-check("crypto import retarget", retargetNodeBuiltins('import{randomUUID as jbe}from"crypto";import Q from"ws";') === 'import{randomUUID as jbe}from"./cp-crypto.js";import Q from"./ws.js";');
+check("crypto import retarget", retargetNodeBuiltins('import{randomUUID as jbe}from"crypto";import Q from"ws";import{rootCertificates}from"tls";') === 'import{randomUUID as jbe}from"./cp-crypto.js";import Q from"./ws.js";import{rootCertificates}from"./cp-tls.js";');
+check("tls roots", (tlsShim().match(/-----BEGIN CERTIFICATE-----/g) || []).length > 100);
 const dir = mkdtempSync(join(tmpdir(), "cp-crypto-"));
 const file = join(dir, "cp-crypto.js");
 writeFileSync(file, cryptoShim());
