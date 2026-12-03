@@ -1,19 +1,26 @@
+import { DurableObject } from "cloudflare:workers";
 import { Admission } from "./admission";
 import { adminResponse } from "./admin";
 import { serve, sourceIP, websocketWire } from "./gateway";
 import { siteResponse } from "./site";
 import { VM } from "./tenant";
+import type { WorkerLoader } from "./host/runtime/dynamic";
 
 export { Admission, VM };
+/** Kept so migration v3 can apply on a fresh database; v4 deletes the stored class. */
+export class PackageStore extends DurableObject<Env> {
+	constructor(ctx: DurableObjectState, env: Env) { super(ctx, env); }
+}
 export interface Env {
 	VM: DurableObjectNamespace<VM>;
 	ADMISSION: DurableObjectNamespace<Admission>;
+	/** Shared npm prefix. Every VM mounts this same bucket at ~/.local. */
+	PACKAGES: R2Bucket;
+	LOADER: WorkerLoader;
 	ASSETS: Fetcher;
 	GATEWAY_HOST_KEY: string;
 	MITM_CA_KEY: string;
 	ADMIN_TOKEN?: string;
-	AI: Ai;
-	AGENT_MODEL?: string;
 	SWAP_MODE?: string;
 	GUEST_MEMORY_MIB?: string;
 	SWAP_MIB?: string;

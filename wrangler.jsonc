@@ -9,7 +9,10 @@
   "compatibility_flags": [
     "no_handle_cross_request_promise_resolution"
   ],
-  "ai": { "binding": "AI" },
+  // npm/node/python host commands load Dynamic Workers through this binding.
+  "worker_loaders": [
+    { "binding": "LOADER" }
+  ],
   // Workers Paid maximum (5 min CPU per invocation). A guest session is one
   // long VM.open invocation, so the 30 s default killed pip-sized jobs.
   "limits": { "cpu_ms": 300000 },
@@ -50,6 +53,24 @@
       "new_sqlite_classes": [
         "Admission"
       ]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": [
+        "PackageStore"
+      ]
+    },
+    {
+      "tag": "v4",
+      "deleted_classes": [
+        "PackageStore"
+      ]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PACKAGES",
+      "bucket_name": "computerplease-packages"
     }
   ],
   "rules": [
@@ -66,6 +87,14 @@
         "**/*.seed",
         "**/site/media/*.png",
         "**/site/media/*.woff2"
+      ],
+      "fallthrough": true
+    },
+    {
+      "type": "Text",
+      "globs": [
+        "**/*.worker.js",
+        "**/*.worker.py"
       ],
       "fallthrough": true
     },

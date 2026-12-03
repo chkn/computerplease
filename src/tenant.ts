@@ -9,6 +9,10 @@ import { CA_CERT_PEM } from "./leaf-cert";
 import { ProgramVolume } from "./program-disk";
 import { SwapDisk, swapStats } from "./swap-disk";
 import { hostBridge, hostCommands, runHostJob, type HostBridge } from "./host";
+import { preparePackageMount } from "./host/runtime/mount";
+import { readClaudeManifest, readClaudeSources } from "./host/runtime/bunfs";
+import { dispatch } from "./host/runtime/r2fs";
+import { isPackageWrite, npmWriteAllowed } from "./host/runtime/write-gate";
 import type { Env } from "./index";
 
 if (!("location" in globalThis)) {
@@ -25,8 +29,8 @@ export interface ShellOptions {
 }
 
 const welcome = "Welcome to your Alpine VM. Your SSH key opens this same persistent disk.\r\n" +
-	"Try: agent \"create hello.py that prints the date and run it\"  (agent -c continues)\r\n" +
-	"The agent runs on Workers AI outside this VM. No API key needed.\r\n";
+	"npm, node, and python run in Dynamic Workers. Global packages install to ~/.local (read-only here).\r\n" +
+	"Try: npm install -g <package>    then run its bin from ~/.local/bin\r\n";
 
 // unkernel supports one running kernel per thread. Cloudflare may place
 // several VM objects in one JS isolate. Keep only capacity metadata here.
@@ -221,6 +225,8 @@ async function boot(ctx: DurableObjectState, env: Env) {
 			await programs.drive(provision(vm, controller.signal, swapSetup(cfg)));
 			if (swap) swaps.set(vm, swap);
 			mark(t0, "guest provisioned");
+			await vm.mount("/home/user/.local", await preparePackageMount(env.PACKAGES), { readOnly: true, timeout: 30_000, requestTimeout: 60_000 });
+			mark(t0, "package prefix mounted");
 			volumes.set(vm, programs);
 			if (net) networks.set(vm, net);
 			host.attach(vm);
@@ -292,6 +298,12 @@ CA
 			cat /etc/ssl/computerplease-ca.pem >> /etc/ssl/certs/ca-certificates.crt
 		fi
 		chmod 644 /etc/ssl/computerplease-ca.pem
+		mkdir -p /home/user/.local
+		chown user:user /home/user/.local
+		touch /home/user/.profile /home/user/.bashrc
+		grep -q '.local/bin' /home/user/.profile || printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> /home/user/.profile
+		grep -q '.local/bin' /home/user/.bashrc || printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> /home/user/.bashrc
+		chown user:user /home/user/.profile /home/user/.bashrc
 		${swapLines}
 	`], { user: "root", signal, timeout: 5500 });
 	if (result.exitCode !== 0) throw new Error("Persistent guest setup failed");
@@ -468,6 +480,21 @@ export class VM extends DurableObject<Env> {
 	}
 	/** One guest invocation of a host command (host/bridge.ts). */
 	runHostJob(token: string) { return runHostJob(token); }
+	/**
+	 * Shared R2 package tree. Dynamic Workers call this while runHostJob is awaiting them.
+	 * Reads are open. Writes require the token npm sets for its own worker only.
+	 */
+	pkg(op: string, payload?: Record<string, unknown>) {
+		const body = { ...(payload ?? {}) };
+		const token = body.token;
+		delete body.token;
+		if (op === "claudeManifest") return readClaudeManifest(this.env.PACKAGES);
+		if (op === "claudeSources") return readClaudeSources(this.env.PACKAGES, Array.isArray(body.names) ? body.names.map(String) : []);
+		if (isPackageWrite(op) && !npmWriteAllowed(this.ctx.id.toString(), token)) {
+			throw new Error(`EROFS: ${op} (only npm can write the package store)`);
+		}
+		return dispatch(this.env.PACKAGES, op, body);
+	}
 	async alarm() {
 		const now = Date.now();
 		for (const session of this.#sessions) {

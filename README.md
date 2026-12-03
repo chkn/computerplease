@@ -19,18 +19,24 @@ Spectrum TCP :22
 
 [Spectrum](https://developers.cloudflare.com/spectrum/how-to/route-tcp-traffic-to-a-worker/) accepts raw TCP on `ssh.computerplease.dev:22` and hands it to this Worker. The Worker’s `connect()` handler speaks SSH, verifies the client key, and sends the session to `VM.idFromName(fingerprint)`. That Durable Object boots a 64 MiB guest with a 128 MiB disk and 128 MiB of SQLite-backed swap. There is also a WebSocket fallback at `/ws` for when raw TCP isn’t available (`scripts/ssh-proxy.mjs`).
 
-## The `agent` command
+## `npm`, `node`, and `python`
 
-Most coding agents won’t fit in 64 MB of RAM. But the kernel is just running inside a Worker, so a guest command can be a shim that calls out to the JavaScript host. `agent` is the first of those: [Pi Durable](https://github.com/earendil-works/pi) running on [Workers AI](https://developers.cloudflare.com/workers-ai/) in the same Durable Object.
+The kernel is a wasm CPU with 64 MiB of RAM, so Node and CPython do not run inside the guest. Those commands are host shims: `/run/kw/bin/{npm,node,python,python3}` forward argv, cwd, and stdio to the tenant Durable Object, which loads a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/) (`env.LOADER`) to do the work.
+
+`npm install -g` resolves the registry inside that worker and streams tarballs into one shared R2 bucket (`PACKAGES`). Every VM 9p-mounts that same tree read-only at `/home/user/.local`, and `~/.local/bin` is on `PATH`. Hard links are two metadata objects that name one blob. Only the npm installer can write the bucket: the guest mount answers changes with EROFS, and `node` / `python` / `claude` do not get a write token. A package’s JavaScript runs back in the `node` Dynamic Worker.
 
 ```sh
-agent "create hello.py that prints the date and run it"
-agent -c "now make it print UTC"
+npm install -g @anthropic-ai/claude-code
+claude --version
+node -e 'console.log(process.platform, process.arch)'
+python3 -c 'print("hello")'
 ```
 
-The model and its credentials never enter the VM. This flips the usual Workers model: the host is JavaScript, and the guest is native Linux running on a wasm CPU.
+Scripts see the guest platform (`linux` / `arm64` / musl) so optional dependencies such as `@anthropic-ai/claude-code-linux-arm64-musl` are the ones that get installed. `python` is Workers Python (Pyodide), not CPython: no pip and no native modules. Dynamic Workers reject `eval` / `new Function`, so `node` compiles each script as its own Worker module.
 
-Codex is also on the program volume if you bring your own OpenAI API key. A signed-in ChatGPT session from a Worker hits a 403, so don’t expect that path to work as-is.
+The official `claude` binary is a Bun standalone of about 4000 ESM modules, not one `cli.js` (that layout is what [claude-code-qnx](https://github.com/qnx/claude-code-qnx) extracts). npm reads the `StandaloneModuleGraph` at the `\n---- Bun! ----\n` trailer, stores each module in the same bucket, and points `claude` at `node --claude`. That loads the named graph in a Dynamic Worker instead of execing the ~370 MiB ELF in the 64 MiB guest. `claude --version` prints the real version from the startup imports. `claude --help` also loads `main()` and prints the real usage text.
+
+Codex is still on the program volume if you bring your own OpenAI API key. A signed-in ChatGPT session from a Worker hits a 403, so don’t expect that path to work as-is.
 
 ## Outbound TLS to Cloudflare IPs
 
@@ -49,16 +55,16 @@ If you deploy your own copy, generate a CA with `scripts/gen-mitm-ca.sh` and put
 | Sessions | Two per VM |
 | New machines | 4 verified new keys per source IP per hour, 500 machines total |
 | Session time | 15 s to authenticate, 30 s to request a session, 2 minutes for first boot, 15 minutes idle, 1 hour lifetime |
-| `agent` | 30 prompts/hour and 150/day per machine, 16 tool turns per prompt, 12 KB of tool output, 60 s default / 300 s max command timeout |
+| `npm` / `node` / `python` | Dynamic Workers. Global packages live in one shared R2 bucket, mounted read-only at `/home/user/.local`. Only npm can write it. `python` is Workers Python, not CPython. |
 | Egress | Public IPv4 TCP ports 80 and 443, capped concurrent guest sockets |
 
 unkernel supports one live kernel per isolate thread. The running guest holds a short lease and renews it every 500 ms. If the owner goes silent for more than 3 s, a waiting boot waits one more second and then takes the slot. If the slot is still busy after 8 s, a cold start exits 75.
 
 ## Run it locally
 
-You need Node 24+, npm, Go 1.27+, Python 3.11+, OpenSSH, curl, and `mke2fs` from e2fsprogs. On macOS with Homebrew e2fsprogs, set `MKE2FS="$(brew --prefix e2fsprogs)/sbin/mke2fs"`.
+You need Node 24+, npm, Go 1.27+, Python 3.11+, OpenSSH, curl, and `mke2fs` from e2fsprogs. On macOS, `brew install e2fsprogs` is enough: Homebrew keeps that binary off `PATH`, and `prepare:demo` looks it up in the Homebrew prefix. Set `MKE2FS` if the binary lives somewhere else.
 
-You also need the Alpine guest image at `image/alpine-ssh.erofs`. That file is not in this repo (it’s large). Build it with the steps in [Rebuild the Alpine image](#rebuild-the-alpine-image), or copy one you’ve already built into that path.
+You also need the Alpine guest image at `image/alpine-ssh.erofs` before `prepare:demo`. That file is not in this repo. Build it on Linux with the steps in [Rebuild the Alpine image](#rebuild-the-alpine-image) (Node 24, Zig 0.16, and the unkernel distro tools). That build does not run on macOS; copy `image/alpine-ssh.erofs` over after you build it on Linux. `npm run dev` also needs `kernel/unkernel-swap.wasm`, which is built the same way ([Rebuild the swap-enabled kernel](#rebuild-the-swap-enabled-kernel)).
 
 ```sh
 npm ci

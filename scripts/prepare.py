@@ -23,7 +23,52 @@ root.chmod(0o755)
 (root / "codex-resources").mkdir()
 (root / "codex-resources").chmod(0o755)
 go = os.environ.get("GO", "go")
-mkfs = os.environ.get("MKE2FS", "mke2fs")
+
+def find_mke2fs():
+    """Homebrew's e2fsprogs is keg-only, so mke2fs is not on PATH."""
+    override = os.environ.get("MKE2FS")
+    if override:
+        if Path(override).is_file() or shutil.which(override):
+            return override
+        raise SystemExit(f"MKE2FS={override} is not an executable")
+    found = shutil.which("mke2fs")
+    if found:
+        return found
+    candidates = []
+    brew = shutil.which("brew")
+    if brew:
+        try:
+            prefix = subprocess.check_output(
+                [brew, "--prefix", "e2fsprogs"], text=True, stderr=subprocess.DEVNULL).strip()
+        except (subprocess.CalledProcessError, OSError):
+            prefix = ""
+        if prefix:
+            candidates.append(Path(prefix) / "sbin" / "mke2fs")
+    candidates += [
+        Path("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"),
+        Path("/usr/local/opt/e2fsprogs/sbin/mke2fs"),
+        Path("/usr/sbin/mke2fs"),
+        Path("/sbin/mke2fs"),
+    ]
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    raise SystemExit(
+        "mke2fs was not found.\n"
+        "On macOS, Homebrew's e2fsprogs is keg-only and is not on PATH:\n"
+        "  brew install e2fsprogs\n"
+        "prepare:demo then looks in $(brew --prefix e2fsprogs)/sbin.\n"
+        "Or set MKE2FS to the binary.")
+
+mkfs = find_mke2fs()
+alpine = worker / "image" / "alpine-ssh.erofs"
+if not alpine.is_file():
+    raise SystemExit(
+        "image/alpine-ssh.erofs is missing. It is not in git.\n"
+        "Build it on Linux (Node 24, Zig 0.16, unkernel distro tools) with the\n"
+        "steps in README.md under \"Rebuild the Alpine image\". That build does\n"
+        "not run on macOS; copy the file into image/ after building it elsewhere.\n"
+        "wrangler dev also needs kernel/unkernel-swap.wasm (kernel/README-swap.md).")
 env = dict(os.environ, GOOS="js", GOARCH="wasm", GOTELEMETRY="off",
            GOPATH=str(build / "gopath"), GOCACHE=str(build / "gocache"))
 subprocess.run([go, "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w",

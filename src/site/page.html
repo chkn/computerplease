@@ -72,8 +72,9 @@
       <div class="notes">
         <article><h3>Your key is the key.</h3><p>The Worker verifies your SSH key. Its fingerprint picks your private machine. Come back with the same key and your files are still there. A different key gets a separate disk. Share the private key and you share the machine.</p></article>
         <article><h3>Inside the box.</h3><p><a href="https://github.com/pithings/unkernel">unkernel</a> runs Linux compiled to WebAssembly in a <a href="https://developers.cloudflare.com/durable-objects/">Cloudflare Durable Object</a>. <code>kwemu</code> emulates aarch64. You get Alpine, Bash, and outbound internet. SQLite keeps the disk.</p></article>
-        <article class="agent"><h3>Ask the computer.</h3><p>A coding agent runs on <a href="https://developers.cloudflare.com/workers-ai/">Workers AI</a> in the same Durable Object, outside the VM. In the guest it’s just a command. It runs Bash and edits files as you, in your directory.</p><pre><code>agent "create hello.py that prints the date and run it"
-agent -c "now make it print UTC"</code></pre><p>No API key. The model and its credentials never enter the VM. 30 prompts an hour, 150 a day per machine. Codex is installed too; bring an OpenAI API key.</p></article>
+        <article class="agent"><h3>npm, node, python.</h3><p><code>npm</code>, <code>node</code>, and <code>python</code> are host commands. They run in <a href="https://developers.cloudflare.com/dynamic-workers/">Dynamic Workers</a>, outside the 64&nbsp;MiB guest. Global packages land on a read-only 9p mount at <code>~/.local</code>. Only <code>npm</code> can write that shared store.</p><pre><code>npm install -g @anthropic-ai/claude-code
+claude --version
+python3 -c 'print("hello")'</code></pre><p><code>python</code> is Workers Python, not CPython. Native binaries execute in the guest. Codex is installed too; bring an OpenAI API key.</p></article>
       </div>
     </section>
   </main>

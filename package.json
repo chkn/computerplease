@@ -4,11 +4,6 @@
   "description": "Linux (unkernel, wasm) in a Durable Object, reachable over SSH via Spectrum and a Worker",
   "type": "module",
   "dependencies": {
-    "@earendil-works/chord": "~1.6.1",
-    "@earendil-works/pi-ai": "~1.6.1",
-    "@earendil-works/pi-durable": "~1.6.1",
-    "@earendil-works/pi-schema": "~1.6.1",
-    "agents": "^0.34.1",
     "unkernel": "0.2.0-261127-3b71fa5"
   },
   "private": true,
