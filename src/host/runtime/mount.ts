@@ -1,8 +1,12 @@
-import { FsError, type Fs, type FsAttr, type FsDirEntry, type FsFile, type FsOpenFlags, type FsSetAttr } from "unkernel/web";
+import { FsError, type Fs, type FsAttr, type FsDirEntry, type FsFile, type FsOpenFlags } from "unkernel/web";
 import { NPM_PREFIX } from "./prefix";
-import { CHUNK, chmod, ensureLayout, finish, mkdir, readChunkBytes, readdir, readlink, stat, symlink, unlink, unlinkDir, type VNode } from "./r2fs";
+import { CHUNK, ensureLayout, readChunkBytes, readdir, readlink, stat, type VNode } from "./r2fs";
 
-/** 9p view of the shared R2 package store, mounted at NPM_PREFIX. */
+/**
+ * Read-only 9p view of the shared R2 package store, mounted at NPM_PREFIX.
+ * Change methods are omitted on purpose: the guest gets EROFS. npm writes
+ * through the host command, not through this mount.
+ */
 export class PackageMount implements Fs {
 	#cache = new Map<string, Uint8Array>();
 	constructor(private bucket: R2Bucket) {}
@@ -25,51 +29,15 @@ export class PackageMount implements Fs {
 	}
 
 	async open(path: string, flags: FsOpenFlags): Promise<FsFile> {
+		if (flags.write || flags.truncate || flags.append) throw new FsError("EROFS", path);
 		const node = await this.#must(path);
 		if (node.kind !== "file" || !node.blob) throw new FsError("EISDIR", path);
 		const blob = node.blob;
-		let size = node.size;
-		if (flags.truncate) {
-			const id = crypto.randomUUID();
-			await this.#call(() => finish(this.bucket, full(path), id, node.mode, 0));
-			size = 0;
-		}
+		const size = node.size;
 		return {
 			read: (offset, length) => this.#read(blob, offset, length, size),
 			getattr: () => Promise.resolve(attr({ ...node, size })),
 		};
-	}
-
-	async create(path: string, mode: number): Promise<FsFile> {
-		const id = crypto.randomUUID();
-		await this.#call(() => finish(this.bucket, full(path), id, mode, 0));
-		return this.open(path, { read: true, write: true, truncate: false, append: false });
-	}
-
-	async mkdir(path: string, mode: number) {
-		await this.#call(() => mkdir(this.bucket, full(path), mode));
-	}
-
-	async symlink(path: string, target: string) {
-		await this.#call(() => symlink(this.bucket, full(path), target));
-	}
-
-	async remove(path: string, dir: boolean) {
-		if (dir) {
-			const entries = await this.readdir(path);
-			if (entries.length) throw new FsError("ENOTEMPTY", path);
-			await this.#call(() => unlinkDir(this.bucket, full(path)));
-			return;
-		}
-		await this.#call(() => unlink(this.bucket, full(path)));
-	}
-
-	async rename() {
-		throw new FsError("EPERM", "rename");
-	}
-
-	async setattr(path: string, next: FsSetAttr) {
-		if (next.mode != null) await this.#call(() => chmod(this.bucket, full(path), next.mode!));
 	}
 
 	async #read(blob: string, offset: number, length: number, size: number) {

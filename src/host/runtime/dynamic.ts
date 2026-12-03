@@ -2,6 +2,7 @@ import runnerSource from "./runner.worker.js";
 import pythonSource from "./python.worker.py";
 import { NPM_PREFIX } from "./prefix";
 import type { Env } from "../../index";
+import { claudeLauncher, claudePrelude, cryptoShim, fsPromisesShim, fsShim, readClaudeSources, selectClaudeModules, sourcesToModules, wsShim, type ClaudeManifest } from "./bunfs";
 
 export interface WorkerLoader {
 	load(code: WorkerCode): WorkerStub;
@@ -36,7 +37,7 @@ export interface RunResult {
 
 const COMPAT = "2026-12-03";
 
-export async function runJs(env: Env, tenantId: string, body: Record<string, unknown>, onLog: (text: string) => Promise<void>): Promise<RunResult> {
+export async function runJs(env: Env, tenantId: string, body: Record<string, unknown>, onLog: (text: string) => Promise<void>, writeToken = ""): Promise<RunResult> {
 	const loader = env.LOADER;
 	if (!loader) return { code: 1, stdout: "", stderr: "npm: Worker Loader binding is missing (worker_loaders in wrangler.jsonc)\n" };
 	const worker = loader.load({
@@ -44,7 +45,7 @@ export async function runJs(env: Env, tenantId: string, body: Record<string, unk
 		compatibilityFlags: ["nodejs_compat"],
 		mainModule: "index.js",
 		modules: { "index.js": runnerSource },
-		env: { FS: env.VM.get(env.VM.idFromString(tenantId)) },
+		env: workerFs(env, tenantId, writeToken),
 	});
 	const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/run", {
 		method: "POST",
@@ -105,15 +106,33 @@ async function readNdjson(response: Response, onLog: (text: string) => Promise<v
 	return result;
 }
 
-/** Compile a guest script into a Dynamic Worker module. `new Function` is rejected there. */
-export async function runScriptModule(env: Env, tenantId: string, job: { source: string; filename: string; argv: string[]; cwd: string; env?: Record<string, string> }): Promise<RunResult> {
+function workerFs(env: Env, tenantId: string, writeToken = "") {
+	return {
+		FS: env.VM.get(env.VM.idFromString(tenantId)),
+		...(writeToken ? { NPM_TOKEN: writeToken } : {}),
+	};
+}
+
+/**
+ * Compile a guest script into its own module so it cannot see the package-store
+ * binding. `new Function` is rejected inside Dynamic Workers. Pass writeToken
+ * only for npm lifecycle scripts; flush then presents that token on writes.
+ */
+export async function runScriptModule(env: Env, tenantId: string, job: { source: string; filename: string; argv: string[]; cwd: string; env?: Record<string, string> }, writeToken = ""): Promise<RunResult> {
 	const loader = env.LOADER;
 	if (!loader) return { code: 1, stdout: "", stderr: "node: Worker Loader binding is missing\n" };
 	const body = job.source.startsWith("#!") ? job.source.slice(job.source.indexOf("\n") + 1) : job.source;
 	const dirname = job.filename.includes("/") ? job.filename.slice(0, job.filename.lastIndexOf("/")) : job.cwd;
+	const user = [
+		"export function main(require, module, exports, __filename, __dirname, process, Buffer, console) {",
+		body,
+		"}",
+		"",
+	].join("\n");
 	const run = [
 		'import { Buffer } from "node:buffer";',
 		'import { loadMem, setupScript, flush } from "./runtime.js";',
+		'import { main } from "./user.js";',
 		`const FILENAME = ${JSON.stringify(job.filename)};`,
 		`const DIRNAME = ${JSON.stringify(dirname)};`,
 		`const ARGV = ${JSON.stringify(job.argv)};`,
@@ -128,15 +147,14 @@ export async function runScriptModule(env: Env, tenantId: string, job: { source:
 		"    const module = { exports: {} };",
 		"    let code = 0;",
 		"    try {",
-		"      (function (require, module, exports, __filename, __dirname, process, Buffer, console) {",
-		body,
-		"      })(host.require, module, module.exports, FILENAME, DIRNAME, host.process, Buffer, host.console);",
+		"      main(host.require, module, module.exports, FILENAME, DIRNAME, host.process, Buffer, host.console);",
 		"      code = host.process.exitCode ?? 0;",
 		"    } catch (error) {",
 		"      if (error && Object.prototype.hasOwnProperty.call(error, \"exitCode\")) code = Number(error.exitCode) || 0;",
 		"      else { host.stderr.push(String(error && error.stack || error) + \"\\n\"); code = 1; }",
 		"    }",
-		"    await flush(env, mem);",
+		"    try { await flush(env, mem); }",
+		"    catch (error) { host.stderr.push(String(error && error.message || error) + \"\\n\"); code = code || 1; }",
 		"    return Response.json({ code, stdout: host.stdout.join(\"\"), stderr: host.stderr.join(\"\") });",
 		"  },",
 		"};",
@@ -148,8 +166,8 @@ export async function runScriptModule(env: Env, tenantId: string, job: { source:
 			compatibilityDate: COMPAT,
 			compatibilityFlags: ["nodejs_compat"],
 			mainModule: "run.js",
-			modules: { "runtime.js": runnerSource, "run.js": run },
-			env: { FS: env.VM.get(env.VM.idFromString(tenantId)) },
+			modules: { "runtime.js": runnerSource, "user.js": user, "run.js": run },
+			env: workerFs(env, tenantId, writeToken),
 		});
 	} catch (error) {
 		return { code: 1, stdout: "", stderr: `node: ${error instanceof Error ? error.message : error}\n` };
@@ -209,91 +227,69 @@ globalThis.Bun = {
 };
 `;
 
-/** Run JS extracted from the Bun standalone inside a Dynamic Worker. */
+/** Run a classic single-file Bun bundle. Current Claude Code builds use runLinkedClaude. */
 export async function runClaudeBundle(env: Env, source: string, args: string[]): Promise<RunResult> {
-	const modern = source.includes("/$bunfs/") || source.includes("cli_after_main_import");
-	if (modern) return runModernClaude(env, source, args);
 	return runClassicClaude(env, source, args);
 }
 
-async function runModernClaude(env: Env, source: string, args: string[]): Promise<RunResult> {
+/** Load the named Bun graph in one Dynamic Worker. --version is the small startup set; --help also loads main(). */
+export async function runLinkedClaude(env: Env, manifest: ClaudeManifest, args: string[]): Promise<RunResult> {
 	const loader = env.LOADER;
 	if (!loader) return { code: 1, stdout: "", stderr: "claude: Worker Loader binding is missing\n" };
-	const names = new Set<string>();
-	for (const match of source.matchAll(/import\{([^}]+)\}from"\/\$bunfs\/root\/[^"]+"/g)) {
-		for (const part of match[1].split(",")) {
-			const name = part.split(" as ").pop()?.trim();
-			if (name && /^[$A-Za-z_][\w$]*$/.test(name)) names.add(name);
-		}
-	}
-	const stub = [
-		"const p = new Proxy(function () { return p; }, { get: () => p, apply: () => p });",
-		"export default p;",
-		...[...names].map(name => `export const ${name} = p;`),
-		"",
-	].join("\n");
-	const rewritten = source
-		.replace(/from"\/\$bunfs\/root\/[^"]+"/g, 'from"./stub.js"')
-		.replace(/import"\/\$bunfs\/root\/[^"]+";/g, 'import"./stub.js";')
-		.replace(/import\("\/\$bunfs\/root\/[^"]+"\)/g, 'import("./stub.js")')
-		.replace(/import\.meta\.require\(/g, "__bunRequire(");
-	const install = `
-globalThis.__out = [];
-globalThis.__err = [];
-const take = (buf, chunk) => { buf.push(typeof chunk === "string" ? chunk : ""); return true; };
-try { process.stdout.write = (chunk) => take(globalThis.__out, chunk); } catch (e) {}
-try { process.stderr.write = (chunk) => take(globalThis.__err, chunk); } catch (e) {}
-console.log = (...a) => { globalThis.__out.push(a.map(String).join(" ") + "\\n"); };
-console.error = (...a) => { globalThis.__err.push(a.map(String).join(" ") + "\\n"); };
-globalThis.__bunRequire = () => ({});
-try { process.argv = ${JSON.stringify(["node", "claude", ...args])}; } catch (e) {}
-`;
-	const launcher = `
-import "./install.js";
-import "./cli.js";
-export default {
-  fetch() {
-    return Response.json({
-      code: 0,
-      stdout: (globalThis.__out || []).join(""),
-      stderr: (globalThis.__err || []).join(""),
-    });
-  },
-};
-`;
+	const selected = selectClaudeModules(manifest, args);
 	try {
-		const worker = loader.load({
+		const sources = await readAllSources(env.PACKAGES, selected.keys);
+		if (sources.length !== selected.keys.length) {
+			return { code: 1, stdout: "", stderr: `claude: package store is missing ${selected.keys.length - sources.length} linked modules. Run npm install -g @anthropic-ai/claude-code again.\n` };
+		}
+		return await fetchClaude(loader.load({
 			compatibilityDate: COMPAT,
 			compatibilityFlags: ["nodejs_compat"],
 			mainModule: "launcher.js",
 			modules: {
-				"install.js": install,
-				"stub.js": stub,
-				"cli.js": rewritten,
-				"launcher.js": launcher,
+				...sourcesToModules(sources),
+				"cp-crypto.js": cryptoShim(),
+				"cp-fs.js": fsShim(),
+				"cp-fs-promises.js": fsPromisesShim(),
+				"ws.js": wsShim(),
+				"prelude.js": claudePrelude(args),
+				"launcher.js": claudeLauncher(manifest.entry),
 			},
-		});
-		const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/claude"));
-		const text = await response.text();
-		const parsed = JSON.parse(text) as RunResult;
-		const version = source.match(/\/\/ Version:\s*([^\n]+)/)?.[1]?.trim();
-		let stdout = parsed.stdout || "";
-		let stderr = parsed.stderr || "";
-		if (!stdout && !stderr) {
-			stdout = version ? `${version}\n` : "";
-			stderr = "claude: ran the extracted CLI bootstrap inside a Dynamic Worker. " +
-				"Claude Code 2.1.335 no longer embeds one cli.js (what the QNX extractor expects); " +
-				"the Bun binary holds about 4000 ESM chunks. /$bunfs imports are stubbed, so this does not reach the interactive prompt.\n";
-		}
-		return { code: parsed.code ?? 0, stdout, stderr };
+		}));
 	} catch (error) {
-		const version = source.match(/\/\/ Version:\s*([^\n]+)/)?.[1]?.trim();
 		const detail = error instanceof Error ? error.message : String(error);
 		return {
 			code: 1,
-			stdout: version ? `${version} (Claude Code, extracted JS)\n` : "",
-			stderr: `claude: Workers runtime stopped in the extracted bundle: ${detail}\nThe Bun binary is ~4000 ESM chunks. This launch loaded the CLI bootstrap with stubbed /$bunfs imports.\n`,
+			stdout: "",
+			stderr: `claude: Workers runtime stopped while loading ${selected.keys.length} modules (${selected.bytes} bytes): ${detail}\n`,
 		};
+	}
+}
+
+async function readAllSources(bucket: Env["PACKAGES"], keys: string[]) {
+	const pending = [...keys];
+	const out: { name: string; text: string }[] = [];
+	while (pending.length) {
+		const batch = await readClaudeSources(bucket, pending);
+		if (!batch.length) break;
+		out.push(...batch);
+		const got = new Set(batch.map(file => file.name));
+		const next = pending.filter(name => !got.has(name));
+		if (next.length === pending.length) break;
+		pending.length = 0;
+		pending.push(...next);
+	}
+	return out;
+}
+
+async function fetchClaude(worker: WorkerStub, body?: string) {
+	const response = await worker.getEntrypoint().fetch(new Request("https://dynamic.worker/claude", body ? { method: "POST", body } : undefined));
+	const text = await response.text();
+	try {
+		const parsed = JSON.parse(text) as RunResult;
+		return { code: parsed.code ?? 1, stdout: parsed.stdout || "", stderr: parsed.stderr || "" };
+	} catch {
+		return { code: 1, stdout: "", stderr: text || "claude: empty response from the linked bundle\n" };
 	}
 }
 

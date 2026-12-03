@@ -2,8 +2,8 @@ import { NPM_PREFIX } from "./prefix";
 
 /**
  * One R2 bucket shared by every VM. npm install -g writes the tree once;
- * each guest 9p-mounts the same prefix at ~/.local. Hard links are two
- * metadata objects that name the same blob.
+ * each guest 9p-mounts the same prefix read-only at ~/.local. Hard links
+ * are two metadata objects that name the same blob.
  */
 export const CHUNK = 1024 * 1024;
 const META = "pkg/meta/";

@@ -394,7 +394,8 @@ export class BunScanner {
 function fsOf(env) {
 	const raw = env.FS;
 	if (!raw || typeof raw.pkg !== "function") return raw;
-	const call = (op, payload) => raw.pkg(op, payload ?? {});
+	const token = env.NPM_TOKEN;
+	const call = (op, payload) => raw.pkg(op, { ...(payload || {}), ...(token ? { token } : {}) });
 	return {
 		mkdir: (path, mode) => call("mkdir", { path, mode }),
 		unlink: (path) => call("unlink", { path }),

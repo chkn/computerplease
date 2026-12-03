@@ -1,8 +1,10 @@
 import type { HostCommandContext } from "unkernel/web";
 import type { HostCommandFactory, HostTools } from "../bridge";
-import { runClaudeBundle, runJs, runPython, runScriptModule, type NpmScript, type RunResult } from "./dynamic";
-import { decodeBase64, readSmall, readText, writeText } from "./r2fs";
+import { indexClaudeGraph, readClaudeManifest } from "./bunfs";
+import { runLinkedClaude, runJs, runPython, runScriptModule, type NpmScript, type RunResult } from "./dynamic";
+import { decodeBase64, readSmall, readText, stat, writeText } from "./r2fs";
 import { NPM_PREFIX } from "./prefix";
+import { closeNpmWrites, openNpmWrites } from "./write-gate";
 
 const dec = new TextDecoder();
 
@@ -99,7 +101,7 @@ function splitCommand(command: string) {
 	return out;
 }
 
-async function runNpmScript(host: HostTools, c: HostCommandContext, script: NpmScript) {
+async function runNpmScript(host: HostTools, c: HostCommandContext, script: NpmScript, writeToken: string) {
 	const parts = splitCommand(script.command);
 	if (parts[0] !== "node") return emit(c, { code: 1, stdout: "", stderr: `npm: cannot run lifecycle script (${script.command})\n` });
 	let source = "";
@@ -118,11 +120,12 @@ async function runNpmScript(host: HostTools, c: HostCommandContext, script: NpmS
 	const writer = c.stdout.getWriter();
 	await writer.write(`> ${script.command}\n`).catch(() => {});
 	writer.releaseLock();
-	const result = await runScriptModule(host.env, host.id, { source, filename, argv, cwd: script.cwd, env: script.env });
+	const result = await runScriptModule(host.env, host.id, { source, filename, argv, cwd: script.cwd, env: script.env }, writeToken);
 	return emit(c, result);
 }
 
 export const npm: HostCommandFactory = (host) => async (c) => {
+	const token = openNpmWrites(host.id);
 	try {
 		const result = await runJs(host.env, host.id, {
 			op: "npm",
@@ -130,37 +133,50 @@ export const npm: HostCommandFactory = (host) => async (c) => {
 			cwd: c.cwd || "/home/user",
 			env: guestEnv(c),
 			stdin: c.isTTY.stdin ? "" : await readStdin(c.stdin),
-		}, logTo(c));
+		}, logTo(c), token);
 		if (result.code) return await emit(c, result);
 		for (const script of result.scripts ?? []) {
-			const code = await runNpmScript(host, c, script);
+			const code = await runNpmScript(host, c, script, token);
 			if (code) return code;
 		}
-		const note = await installClaudeLauncher(host);
+		const note = await installClaudeLauncher(host, async (line) => {
+			const writer = c.stdout.getWriter();
+			await writer.write(line).catch(() => {});
+			writer.releaseLock();
+		});
 		if (note) result.stdout += note;
 		return await emit(c, { code: 0, stdout: result.stdout, stderr: result.stderr });
 	} catch (error) {
 		return await emit(c, { code: 1, stdout: "", stderr: `npm: ${error instanceof Error ? error.message : error}\n` });
+	} finally {
+		closeNpmWrites(host.id);
 	}
 };
 
 const CLAUDE_BUNDLE = "/home/user/.local/lib/claude-code.bundle.js";
+const CLAUDE_ELF = "/home/user/.local/lib/node_modules/@anthropic-ai/claude-code-linux-arm64-musl/claude";
 const CLAUDE_LAUNCHER = "#!/bin/sh\nexec node --claude \"$@\"\n";
 
-async function installClaudeLauncher(host: HostTools) {
+async function installClaudeLauncher(host: HostTools, log: (line: string) => Promise<void>) {
+	const elf = await stat(host.env.PACKAGES, CLAUDE_ELF);
 	const js = await readText(host.env.PACKAGES, CLAUDE_BUNDLE);
-	if (!js) return "";
+	if (!elf?.blob && !js) return "";
 	await writeText(host.env.PACKAGES, `${NPM_PREFIX}/bin/claude`, CLAUDE_LAUNCHER, 0o755);
-	return `claude: extracted Bun bundle (${(js.length / 1024).toFixed(0)} KB), launching it with node instead of the native ELF\n`;
+	if (!elf?.blob) return "claude: launcher installed, but the musl binary is not in the package store yet\n";
+	return indexClaudeGraph(host.env.PACKAGES, log);
 }
 
 async function runClaude(host: HostTools, c: HostCommandContext, args: string[]) {
 	try {
-		const js = await readText(host.env.PACKAGES, CLAUDE_BUNDLE);
-		if (!js) {
-			return await emit(c, { code: 1, stdout: "", stderr: "claude: no extracted JS bundle. Run npm install -g @anthropic-ai/claude-code first.\nThe native ELF is too large for this 64 MiB guest.\n" });
+		const manifest = await readClaudeManifest(host.env.PACKAGES);
+		if (!manifest) {
+			return await emit(c, {
+				code: 1,
+				stdout: "",
+				stderr: "claude: the Bun module graph is not in the package store. Run npm install -g @anthropic-ai/claude-code so npm can link it.\n",
+			});
 		}
-		const result = await runClaudeBundle(host.env, js, args);
+		const result = await runLinkedClaude(host.env, manifest, args);
 		return await emit(c, result);
 	} catch (error) {
 		return await emit(c, { code: 1, stdout: "", stderr: `claude: ${error instanceof Error ? error.message : error}\n` });
